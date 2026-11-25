@@ -748,13 +748,13 @@ struct Hs64PrefillTraits : public Hs64Traits<HeadDimK, false, Arch> {
         __mbarrier_t barrier_Q;
         __mbarrier_t barriers_K0[kNumKBarriers];
         __mbarrier_t barriers_K1[kNumKBarriers];
+        // Place warp maxima in the alignment padding preceding the P tiles.
+        cute::array_aligned<float, 2 * Base::kAtomLayoutM * Base::kBlockN> head_max_partials;
         static constexpr size_t kSPElems = size_t{2} * Base::kBlockM * Base::kBlockN;
         static constexpr size_t kSPAlign = size_t{Base::kBlockM} * Base::kBlockN * sizeof(InputT);
         cute::array_aligned<InputT, kSPElems, kSPAlign> smem_sP;
         cute::array_aligned<InputT, Base::kBlockM * 64, kSPAlign> smem_parked_q5;
         cute::array_aligned<InputT, cosize_v<typename Base::SmemLayoutKHigh4>, kSPAlign> smem_even_high;
-        // Per-warp column maxima for both WGs. Fits in the existing tail padding.
-        cute::array_aligned<float, 2 * Base::kAtomLayoutM * Base::kBlockN> head_max_partials;
     };
     using SharedMemoryPlan = std::conditional_t<
         kParkQ5Fragment, ParkedQ5SharedMemoryPlan, typename Base::SharedMemoryPlan>;
