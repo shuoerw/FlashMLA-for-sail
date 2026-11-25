@@ -10,10 +10,11 @@ from flash_mla.flash_mla_interface import (
 )
 
 from flash_mla import fused_norm_rope_attn_rope_cast
-from flash_mla_cuda import QuantizedAttentionConfig
+from flash_mla_cuda import QuantizedAttentionConfig, sparse_indices_to_physical
 
 __all__ = [
     "QuantizedAttentionConfig",
+    "sparse_indices_to_physical",
     "flash_mla_sparse_quantized_fwd",
     "flash_mla_sparse_quantized_decode_fwd",
     "FlashMLASchedMeta",
