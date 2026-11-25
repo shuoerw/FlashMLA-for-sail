@@ -2244,10 +2244,8 @@ __forceinline__ __device__ void wg1_bunch_0_pre_crosscut_finish(
 // each warp. Four M-warps cover all 64 heads, with each WG owning a distinct
 // tile of candidate columns.
 template<typename T, typename Scores>
-__forceinline__ __device__ void hs64_store_head_max(
-    const Scores &scores, const Flash_fwd_params &params, int batch_idx,
-    int start_token, int seqlen_k, int wg, int thread,
-    float *partials, cutlass::bfloat16_t *head_max) {
+__forceinline__ __device__ void hs64_reduce_head_max(
+    const Scores &scores, int wg, int thread, float *partials) {
     static_assert(T::kArch == 89 && T::kBlockM == 64 && T::kIsCrossCut &&
                   T::kAtomLayoutM == 4 && T::kAtomLayoutN == 2 &&
                   T::kScoreLaneStride == 2);
@@ -2272,7 +2270,17 @@ __forceinline__ __device__ void hs64_store_head_max(
             wg_partials[warp_m * cols + col + 1] = second;
         }
     }
-    hs64_shared_exchange_sync<T>(6 + wg, 256);
+}
+
+// The same CTA rendezvous that publishes the softmax scale also makes the
+// warp-local maxima visible to the threads storing one value per candidate.
+template<typename T>
+__forceinline__ __device__ void hs64_store_head_max(
+    const Flash_fwd_params &params, int batch_idx, int start_token,
+    int seqlen_k, int wg, int thread, const float *partials,
+    cutlass::bfloat16_t *head_max) {
+    constexpr int cols = T::kBlockN;
+    const float *wg_partials = partials + wg * T::kAtomLayoutM * cols;
     const int token = start_token + thread;
     if (thread < cols && token < seqlen_k) {
         const int index = params.indices_ptr[int64_t(batch_idx) * params.indices_batch_stride + token];
@@ -4716,9 +4724,7 @@ __forceinline__ __device__ void wg0_subroutine(
     Tensor rPb = make_tensor<typename T::InputT>(
         partition_fragment_C(typename T::TiledMma{}, Shape<Int<T::BLOCK_SIZE_M>, Int<T::kBlockN>>{}).layout());
     if constexpr (kHs64StoreHeadMax<T>) {
-        hs64_store_head_max<T>(rP0, params, batch_idx,
-            start_token_idx, seqlen_k, 0, idx_in_warpgroup,
-            head_max_partials, head_max);
+        hs64_reduce_head_max<T>(rP0, 0, idx_in_warpgroup, head_max_partials);
     }
     if constexpr (Hs64HasFusedHooks<T>::value) {
         T::template scale_fused_scores<T>(rP0, idx_in_warpgroup, fused_q_norm);
@@ -4745,6 +4751,11 @@ __forceinline__ __device__ void wg0_subroutine(
     } else {
         cutlass::arch::NamedBarrier::arrive(
             T::NUM_THREADS, static_cast<cutlass::arch::ReservedNamedBarriers>(1));
+    }
+
+    if constexpr (kHs64StoreHeadMax<T>) {
+        hs64_store_head_max<T>(params, batch_idx, start_token_idx, seqlen_k,
+                               0, idx_in_warpgroup, head_max_partials, head_max);
     }
 
     // For M64, the CTA-wide bar.sync publishes sScale0/sM to WG1.
@@ -5289,9 +5300,7 @@ __forceinline__ __device__ void wg1_subroutine(
     // Pre-compute cur_max before barrier because it does not depend on
     // sM/sScale0. The cross-cut path includes its cross-N exchange.
     if constexpr (kHs64StoreHeadMax<T> && !IS_BLK0_LAST) {
-        hs64_store_head_max<T>(rP1, params, batch_idx,
-            start_token_idx + T::kBlockN, seqlen_k, 1, idx_in_warpgroup,
-            head_max_partials, head_max);
+        hs64_reduce_head_max<T>(rP1, 1, idx_in_warpgroup, head_max_partials);
     }
     if constexpr (Hs64HasFusedHooks<T>::value) {
         T::template scale_fused_scores<T>(rP1, idx_in_warpgroup, fused_q_norm);
@@ -5308,6 +5317,11 @@ __forceinline__ __device__ void wg1_subroutine(
 
     // Wait for WG0's sScale0/sM update after precomputing cur_max.
     { hs64_shared_exchange_sync<T>(1, T::NUM_THREADS); }  // sScale0Ready
+
+    if constexpr (kHs64StoreHeadMax<T> && !IS_BLK0_LAST) {
+        hs64_store_head_max<T>(params, batch_idx, start_token_idx + T::kBlockN, seqlen_k,
+                               1, idx_in_warpgroup, head_max_partials, head_max);
+    }
 
     if constexpr (kStageOddFp8) {
         // bar1 follows both WGs' raw Q6/Q7 register loads.
