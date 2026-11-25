@@ -280,6 +280,8 @@ def flash_mla_sparse_fwd(
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    *,
+    head_max_out: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Sparse attention prefill kernel
@@ -298,6 +300,11 @@ def flash_mla_sparse_fwd(
             In extremely rare cases (topk_length provided, there is a valid topk index between topk_length[i] ~ s_kv, and that topk index points to a k token containing NaN), operator output will contain NaN, so please avoid this situation.
         out: optional pre-allocated output tensor with shape [s_q, h_q, d_v], bfloat16, contiguous on the last dim. If provided, the result will be written into this buffer to avoid allocation.
 
+        head_max_out: optional contiguous BF16 [s_q, topk] buffer for raw
+            QK maxima over query heads, before scale and softmax. Supported on
+            M890 with H64/D512 shared KV. Invalid candidate indices in the
+            valid prefix receive -inf; positions beyond topk_length are unspecified.
+
     Returns:
         (output, max_logits, lse)
         About the definition of output, max_logits and lse, please refer to README.md
@@ -305,6 +312,10 @@ def flash_mla_sparse_fwd(
         - max_logits:  [s_q, h_q], float
         - lse: [s_q, h_q], float, 2-based log-sum-exp
     """
+    if head_max_out is not None:
+        return flash_mla_cuda.sparse_prefill_fwd_with_head_max(
+            q, kv, indices, sm_scale, d_v, attn_sink, topk_length, out, head_max_out
+        )
     results = flash_mla_cuda.sparse_prefill_fwd(
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length, out
     )

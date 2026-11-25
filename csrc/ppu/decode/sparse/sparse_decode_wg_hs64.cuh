@@ -233,6 +233,17 @@ template<int HeadDim, int Arch>
 inline constexpr bool kHs64PrefillFourQueryGroups<
     Hs64PrefillFourQueryTraits<HeadDim, Arch>> = true;
 
+template<typename T>
+struct Hs64HeadMaxPrefillTraits : T {
+    static constexpr bool kStoreHeadMax = true;
+};
+
+template<typename T, typename = void>
+inline constexpr bool kHs64StoreHeadMax = false;
+template<typename T>
+inline constexpr bool kHs64StoreHeadMax<T, std::void_t<decltype(T::kStoreHeadMax)>> =
+    T::kStoreHeadMax;
+
 template<typename T, typename KvOffset>
 struct Hs64KvOffsetTraits : T {
     using kv_offset_t = KvOffset;
@@ -2226,6 +2237,53 @@ __forceinline__ __device__ void wg1_bunch_0_pre_crosscut_finish(
         if constexpr (!kHs64DirectPeerMax<T>)
             cur_max = __shfl_sync(0xffffffff, cur_max, (lane / 4) * 4);
         r_cur_max[local_row_idx] = cur_max * scale_softmax_log2;
+    }
+}
+
+// SM89 QK places eight head lanes at the same candidate columns within
+// each warp. Four M-warps cover all 64 heads, with each WG owning a distinct
+// tile of candidate columns.
+template<typename T, typename Scores>
+__forceinline__ __device__ void hs64_store_head_max(
+    const Scores &scores, const Flash_fwd_params &params, int batch_idx,
+    int start_token, int seqlen_k, int wg, int thread,
+    float *partials, cutlass::bfloat16_t *head_max) {
+    static_assert(T::kArch == 89 && T::kBlockM == 64 && T::kIsCrossCut &&
+                  T::kAtomLayoutM == 4 && T::kAtomLayoutN == 2 &&
+                  T::kScoreLaneStride == 2);
+    constexpr int cols = T::kBlockN;
+    const int warp_m = (thread / 32) % T::kAtomLayoutM;
+    const int warp_n = (thread / 32) / T::kAtomLayoutM;
+    const int lane = thread % 32;
+    float *wg_partials = partials + wg * T::kAtomLayoutM * cols;
+    #pragma unroll
+    for (int i = 0; i < size(scores); i += 4) {
+        const int group = i / 4;
+        const int col = (group / 2) * 32 + warp_n * 16 + (group % 2) * 8 + (lane % 4) * 2;
+        float first = fmaxf(scores(i), scores(i + 2));
+        float second = fmaxf(scores(i + 1), scores(i + 3));
+        #pragma unroll
+        for (int delta = 4; delta <= 16; delta *= 2) {
+            first = fmaxf(first, __shfl_xor_sync(0xffffffffu, first, delta));
+            second = fmaxf(second, __shfl_xor_sync(0xffffffffu, second, delta));
+        }
+        if (lane < 4) {
+            wg_partials[warp_m * cols + col] = first;
+            wg_partials[warp_m * cols + col + 1] = second;
+        }
+    }
+    hs64_shared_exchange_sync<T>(6 + wg, 256);
+    const int token = start_token + thread;
+    if (thread < cols && token < seqlen_k) {
+        const int index = params.indices_ptr[int64_t(batch_idx) * params.indices_batch_stride + token];
+        float maximum = -INFINITY;
+        if (index >= 0 && index < params.num_blocks) {
+            #pragma unroll
+            for (int m = 0; m < T::kAtomLayoutM; ++m) {
+                maximum = fmaxf(maximum, wg_partials[m * cols + thread]);
+            }
+        }
+        head_max[int64_t(batch_idx) * params.topk + token] = cutlass::bfloat16_t(maximum);
     }
 }
 
@@ -4600,7 +4658,8 @@ __forceinline__ __device__ void wg0_subroutine(
     typename T::InputT* (&precomp_ptr1)[T::kGmemPasses],
     bool (&precomp_valid0)[T::kGmemPasses],
     bool (&precomp_valid1)[T::kGmemPasses],
-    float* smem_cross_n_reduction
+    float* smem_cross_n_reduction,
+    float *head_max_partials, cutlass::bfloat16_t *head_max
 ) {
     constexpr bool kEarlyNextK0Addr =
         T::kIsPrefill && T::kArch == 89;
@@ -4656,6 +4715,11 @@ __forceinline__ __device__ void wg0_subroutine(
     // upper half uninitialized and mis-maps retile_S in save_rP*_to_sP.
     Tensor rPb = make_tensor<typename T::InputT>(
         partition_fragment_C(typename T::TiledMma{}, Shape<Int<T::BLOCK_SIZE_M>, Int<T::kBlockN>>{}).layout());
+    if constexpr (kHs64StoreHeadMax<T>) {
+        hs64_store_head_max<T>(rP0, params, batch_idx,
+            start_token_idx, seqlen_k, 0, idx_in_warpgroup,
+            head_max_partials, head_max);
+    }
     if constexpr (Hs64HasFusedHooks<T>::value) {
         T::template scale_fused_scores<T>(rP0, idx_in_warpgroup, fused_q_norm);
     }
@@ -5186,7 +5250,8 @@ __forceinline__ __device__ void wg1_subroutine(
     bool (&precomp_valid0)[T::kGmemPasses],
     bool (&precomp_valid1)[T::kGmemPasses],
     float* smem_cross_n_reduction,
-    unsigned (&preloaded_valid_words)[2]
+    unsigned (&preloaded_valid_words)[2],
+    float *head_max_partials, cutlass::bfloat16_t *head_max
 ) {
     constexpr bool kEarlyNextOddAddr = T::kIsPrefill && T::kArch == 89 &&
         T::kHasExtraKTile && !T::kMultiPrefillHeadTiles && kHs64LocalOddLow<T>;
@@ -5223,6 +5288,11 @@ __forceinline__ __device__ void wg1_subroutine(
 
     // Pre-compute cur_max before barrier because it does not depend on
     // sM/sScale0. The cross-cut path includes its cross-N exchange.
+    if constexpr (kHs64StoreHeadMax<T> && !IS_BLK0_LAST) {
+        hs64_store_head_max<T>(rP1, params, batch_idx,
+            start_token_idx + T::kBlockN, seqlen_k, 1, idx_in_warpgroup,
+            head_max_partials, head_max);
+    }
     if constexpr (Hs64HasFusedHooks<T>::value) {
         T::template scale_fused_scores<T>(rP1, idx_in_warpgroup, fused_q_norm);
     }
@@ -5587,7 +5657,8 @@ __forceinline__ __device__ void wg1_subroutine(
 // one query per CTA; decode uses the split-KV scheduler described below.
 template<typename T, bool ALLOW_EXTRA>
 __forceinline__ __device__ void hs64_attention(
-    const Flash_fwd_mla_params &params, float *max_logits_ptr = nullptr) {
+    const Flash_fwd_mla_params &params, float *max_logits_ptr = nullptr,
+    cutlass::bfloat16_t *head_max = nullptr) {
     // grid shape: [
     // 	seqlen_q_ori,
     // 	ngroups / BLOCK_SIZE_M (decode requires one KV head),
@@ -5623,6 +5694,8 @@ __forceinline__ __device__ void hs64_attention(
     extern __shared__ char wksp_buf[];
     using SharedMemoryPlan = typename T::SharedMemoryPlan;
     SharedMemoryPlan &plan = *reinterpret_cast<SharedMemoryPlan *>(wksp_buf);
+    float *head_max_partials = nullptr;
+    if constexpr (kHs64StoreHeadMax<T>) head_max_partials = plan.head_max_partials.data();
     Tensor sQ = make_tensor(make_smem_ptr(plan.smem_sQ.data()), (typename T::SmemLayoutQ){});
     // Use a swizzled K layout compatible with TSM_LD_SWZL and SmemLayoutVDirect.
     Tensor sK = make_tensor(make_smem_ptr(plan.smem_sK.data()), (typename T::SmemLayoutKDirect){});
@@ -6433,7 +6506,7 @@ __forceinline__ __device__ void hs64_attention(
                 pre_token_idx0,                                \
                 pre_token_idx1,                                \
                 extra_seqlen_k,                                                      \
-                precomp_ptr0, precomp_ptr1, precomp_valid0, precomp_valid1, smem_cross_n_reduction);          \
+                precomp_ptr0, precomp_ptr1, precomp_valid0, precomp_valid1, smem_cross_n_reduction, head_max_partials, head_max); \
 
             int block_idx = start_block_idx;
             if constexpr (kFixedPrefillBlocks == 4) {
@@ -6557,7 +6630,7 @@ __forceinline__ __device__ void hs64_attention(
                 pre_token_idx1,                                \
                 pre_token_idx0,                                \
                 extra_seqlen_k,                                                      \
-                precomp_ptr0_wg1, precomp_ptr1_wg1, precomp_valid0_wg1, precomp_valid1_wg1, smem_cross_n_reduction, preloaded_valid_words);  \
+                precomp_ptr0_wg1, precomp_ptr1_wg1, precomp_valid0_wg1, precomp_valid1_wg1, smem_cross_n_reduction, preloaded_valid_words, head_max_partials, head_max); \
 
             int block_idx = start_block_idx;
             if constexpr (kFixedPrefillBlocks == 4) {
@@ -7061,7 +7134,8 @@ flash_sparse_prefill_fwd_hs64(__grid_constant__ const SparsePrefillParams params
     p.o_batch_stride = p.seqlen_q * T::kHeadDimV;
     p.o_row_stride = T::kHeadDimV;
     p.indices_batch_stride = params.stride_indices_s_q;
-    hs64_attention<T, false>(p, static_cast<float *>(params.max_logits));
+    hs64_attention<T, false>(p, static_cast<float *>(params.max_logits),
+                             static_cast<cutlass::bfloat16_t *>(params.head_max));
     }
 }
 
@@ -7192,9 +7266,10 @@ static void run_flash_sparse_decode_wg_kernel_hs64_arch(
     }
 }
 
-template<int HeadDim, int Arch, bool GroupQueries, bool MultiHeadTiles>
+template<int HeadDim, int Arch, bool GroupQueries, bool MultiHeadTiles, bool StoreHeadMax = false>
 static void launch_sparse_prefill_hs64(SparsePrefillParams &params) {
-    using T = Hs64PrefillTraits<HeadDim, Arch, GroupQueries, MultiHeadTiles>;
+    using Base = Hs64PrefillTraits<HeadDim, Arch, GroupQueries, MultiHeadTiles>;
+    using T = std::conditional_t<StoreHeadMax, Hs64HeadMaxPrefillTraits<Base>, Base>;
 
     const bool narrow = sparse_decode_hs64_cache_range_supported(
         params.s_kv, 1, HeadDim, params.stride_kv_s_kv);
@@ -7246,6 +7321,10 @@ static void launch_sparse_prefill_hs64_four_queries(SparsePrefillParams &params)
 template<int HeadDim, int Arch>
 void run_flash_sparse_prefill_fwd_hs64(SparsePrefillParams &params) {
     if constexpr (Arch == 89 && HeadDim == 512) {
+        if (params.head_max != nullptr) {
+            launch_sparse_prefill_hs64<HeadDim, Arch, false, false, true>(params);
+            return;
+        }
         if (params.h_q == 64 && params.h_kv == 1 && params.d_v == 512 &&
             params.topk >= 512 && params.topk_length != nullptr && params.s_q < 1024) {
             const auto [major, minor] = get_compute_capability(get_current_device());

@@ -12,7 +12,7 @@ void run_sparse_prefill_fwd_dispatch(SparsePrefillParams &params);
 
 // New interface aligned with FlashMLA reference
 static std::vector<at::Tensor>
-sparse_attn_prefill_interface(
+sparse_attn_prefill_impl(
     const at::Tensor &q,           // seqlen_q x num_heads x head_size
     const at::Tensor &kv,          // seqlen_k x num_heads_k x head_size
     const at::Tensor &indices,     // seqlen_q x num_heads_k x top_k
@@ -20,7 +20,8 @@ sparse_attn_prefill_interface(
     int d_v,
     const std::optional<at::Tensor> &attn_sink,
     const std::optional<at::Tensor> &topk_length,
-    const std::optional<at::Tensor> &out_  // seqlen_q x num_heads x d_v
+    const std::optional<at::Tensor> &out_,  // seqlen_q x num_heads x d_v
+    const std::optional<at::Tensor> &head_max
 ) {
     at::cuda::CUDAGuard device_guard{q.device()};
     auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
@@ -94,6 +95,17 @@ sparse_attn_prefill_interface(
 
         at::cuda::getCurrentCUDAStream().stream()
     };
+    if (head_max.has_value()) {
+        TORCH_CHECK(cc_minor >= 9 && h_q == 64 && h_kv == 1 &&
+                    d_qk == 512 && d_v == 512 && topk >= 512,
+                    "head_max requires M890, H64/D512 shared KV and topk >= 512");
+        TORCH_CHECK(head_max->device() == q.device(), "head_max must be on the query device");
+        KU_CHECK_DTYPE(head_max, torch::kBFloat16);
+        KU_CHECK_SHAPE(head_max, s_q, topk);
+        KU_CHECK_CONTIGUOUS(head_max);
+        params.head_max = head_max->data_ptr();
+        if (s_q == 0) return {out, max_logits, lse};
+    }
     ppu::fmha::FmhaProfParam fmha_prof_params;
     if (ppu::fmha::ProfilingInterface::Instance().get_op_info()){
         hggcStreamCaptureStatus captureStatus;
@@ -125,4 +137,12 @@ sparse_attn_prefill_interface(
     ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
 
     return {out, max_logits, lse};
+}
+
+static std::vector<at::Tensor> sparse_attn_prefill_interface(
+    const at::Tensor &q, const at::Tensor &kv, const at::Tensor &indices,
+    float sm_scale, int d_v, const std::optional<at::Tensor> &attn_sink,
+    const std::optional<at::Tensor> &topk_length, const std::optional<at::Tensor> &out) {
+    return sparse_attn_prefill_impl(q, kv, indices, sm_scale, d_v, attn_sink, topk_length,
+                                    out, std::nullopt);
 }

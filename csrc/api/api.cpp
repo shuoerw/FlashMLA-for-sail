@@ -49,6 +49,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("sparse_decode_fwd", &sparse_attn_decode_interface);
 #endif
     m.def("sparse_prefill_fwd", &sparse_attn_prefill_interface);
+    m.def("sparse_prefill_fwd_with_head_max", &sparse_attn_prefill_impl);
     m.def("sparse_indices_to_physical", &sparse_indices_to_physical);
     m.def("fused_norm_rope_attn_rope_cast_fwd", &fused_norm_rope_attn_rope_cast_fwd);
     m.def("fused_norm_rope_attn_rope_cast_decode", &fused_norm_rope_attn_rope_cast_decode);

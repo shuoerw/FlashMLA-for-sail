@@ -107,6 +107,7 @@ struct SparsePrefillParams {
     void* __restrict__ lse; // [s_q, h_q]
 
     hggcStream_t stream;
+    void* head_max = nullptr;  // [s_q, topk]
 };
 
 static constexpr int TileSchedulerMetaDataSize = 8;
