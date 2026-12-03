@@ -59,6 +59,34 @@ python -m pip install setuptools setuptools-scm
 python setup.py install
 ```
 
+## MiMo Verify4 on M890P
+
+The native BF16 `flash_mla_sparse_fwd` dispatcher selects grouped HS64
+scheduling for 128 query rows (32 requests × 4 positions), 64 query heads,
+one shared KV head, D512 and a cache addressable by 32-bit offsets.
+Each query keeps its own candidate order, valid length and output.
+
+| Candidate width | Head maxima requested | Query grid |
+| --- | --- | --- |
+| 8320 | No | Wave-aligned grouping, 64 CTAs on the tested M890P |
+| 8320 | Yes | 128 CTAs, paired lanes reduce adjacent columns |
+| 2176 | No | 52 CTAs, 24 handling three queries and 28 handling two |
+
+Other layouts retain upstream dispatch. Pass the existing BF16
+`head_max_out` buffer to reuse raw QK scores for reranking. The caller still
+selects top-k and maps positions. No external scheduling libraries, Python
+hooks or mode flags are required. Remove legacy overrides before restarting
+workers and recapturing CUDA Graphs.
+
+Initialize the pinned Actlize submodule and rebuild the native extension
+before running the bitwise regression on an M890P.
+
+```bash
+git submodule update --init --recursive
+python setup.py build_ext --inplace
+python -m pytest -q tests/test_mimo_hs64.py
+```
+
 ## Sparse quantized attention on PPU0015
 
 `flash_mla_with_kvcache` selects native computation for a `float8_e4m3fn`
