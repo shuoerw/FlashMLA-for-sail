@@ -10,14 +10,7 @@ from flash_mla.flash_mla_interface import (
 )
 
 from flash_mla import fused_norm_rope_attn_rope_cast
-from flash_mla_cuda import QuantizedAttentionConfig
-
-
-def sparse_indices_to_physical(indices, lengths, block_table, page_size):
-    """Translate paged logical indices on the current CUDA stream."""
-    from flash_mla.sparse_indices import sparse_indices_to_physical as translate
-
-    return translate(indices, lengths, block_table, page_size)
+from flash_mla_cuda import QuantizedAttentionConfig, sparse_indices_to_physical
 
 __all__ = [
     "QuantizedAttentionConfig",

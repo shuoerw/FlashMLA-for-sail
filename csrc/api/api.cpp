@@ -5,6 +5,7 @@
 #include "dense_decode.h"
 #include "sparse_quantized.h"
 #include "sparse_fwd.h"
+#include "sparse_indices.h"
 #include "fused_norm_rope_attn_rope_cast_fwd.h"
 #ifdef FLASHMLA_C_ENABLE_DECODE_SPARSE
 #include "sparse_decode.h"
@@ -49,6 +50,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
     m.def("sparse_prefill_fwd", &sparse_attn_prefill_interface);
     m.def("sparse_prefill_fwd_with_head_max", &sparse_attn_prefill_impl);
+    m.def("sparse_indices_to_physical", &sparse_indices_to_physical);
     m.def("fused_norm_rope_attn_rope_cast_fwd", &fused_norm_rope_attn_rope_cast_fwd);
     m.def("fused_norm_rope_attn_rope_cast_decode", &fused_norm_rope_attn_rope_cast_decode);
     m.def("permute_q_b_proj", &permute_q_b_proj);
@@ -72,6 +74,8 @@ TORCH_LIBRARY(_flashmla_C, m) {
 
     m.def("sparse_prefill_fwd", make_pytorch_shim(&sparse_attn_prefill_interface));
     m.impl("sparse_prefill_fwd", torch::kCUDA, make_pytorch_shim(&sparse_attn_prefill_interface));
+    m.def("sparse_indices_to_physical", make_pytorch_shim(&sparse_indices_to_physical));
+    m.impl("sparse_indices_to_physical", torch::kCUDA, make_pytorch_shim(&sparse_indices_to_physical));
 
     m.def("fused_norm_rope_attn_rope_cast_fwd", make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd));
     m.impl("fused_norm_rope_attn_rope_cast_fwd", torch::kCUDA, make_pytorch_shim(&fused_norm_rope_attn_rope_cast_fwd));
