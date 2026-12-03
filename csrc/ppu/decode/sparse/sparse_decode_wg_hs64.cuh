@@ -7350,30 +7350,30 @@ static void launch_sparse_prefill_hs64_four_queries(SparsePrefillParams &params)
 template<int HeadDim, int Arch>
 void run_flash_sparse_prefill_fwd_hs64(SparsePrefillParams &params) {
     if constexpr (Arch == 89 && HeadDim == 512) {
-        // MiMo Verify4 at 32 requests per rank. Only specialize the measured
-        // candidate layouts. Each CTA still consumes complete queries in KV order.
-        if (params.s_q == 128 && params.h_q == 64 && params.h_kv == 1 && params.d_v == 512 &&
-            (params.topk == 8320 || params.topk == 2176) &&
+        // Verify4 with 32 requests per rank. Each CTA consumes full queries in KV order.
+        constexpr int kVerifyRows = 32 * 4;
+        constexpr int kLongCandidates = 8192 + 128;
+        constexpr int kShortCandidates = 2048 + 128;
+        constexpr int kShortGrid = 52;  // 24 three-query CTAs and 28 two-query CTAs.
+        const bool single_kv = params.h_q == 64 && params.h_kv == 1 && params.d_v == HeadDim;
+        const bool long_layer = params.topk == kLongCandidates;
+        const bool short_layer = params.topk == kShortCandidates && !params.head_max;
+        if (single_kv && params.s_q == kVerifyRows && (long_layer || short_layer) &&
             sparse_decode_hs64_cache_range_supported(params.s_kv, 1, HeadDim, params.stride_kv_s_kv)) {
-            if (params.head_max != nullptr && params.topk == 8320) {
-                // One CTA per query, retaining grouped staging for the head maxima.
-                launch_sparse_prefill_hs64<HeadDim, Arch, true, false, true>(params, params.s_q);
-                return;
+            if (params.head_max) {
+                // One CTA per query retains grouped staging for head maxima.
+                launch_sparse_prefill_hs64<HeadDim, Arch, true, false, true>(params, kVerifyRows);
+            } else {
+                // Zero selects the usual wave-aligned grouping for long layers.
+                launch_sparse_prefill_hs64<HeadDim, Arch, true, false>(params, short_layer ? kShortGrid : 0);
             }
-            if (params.head_max == nullptr) {
-                // Short layers use 24 three-query CTAs and 28 two-query CTAs.
-                // The first long layer uses the usual wave-aligned grouping.
-                launch_sparse_prefill_hs64<HeadDim, Arch, true, false>(
-                    params, params.topk == 2176 ? 52 : 0);
-                return;
-            }
+            return;
         }
         if (params.head_max != nullptr) {
             launch_sparse_prefill_hs64<HeadDim, Arch, false, false, true>(params);
             return;
         }
-        if (params.h_q == 64 && params.h_kv == 1 && params.d_v == 512 &&
-            params.topk >= 512 && params.topk_length != nullptr && params.s_q < 1024) {
+        if (single_kv && params.topk >= 512 && params.topk_length != nullptr && params.s_q < 1024) {
             const auto [major, minor] = get_compute_capability(get_current_device());
             const int sm_count = get_num_sm(get_current_device());
             // Only this six-to-seven-wave band changes the original dispatch.
