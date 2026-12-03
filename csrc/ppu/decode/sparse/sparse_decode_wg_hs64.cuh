@@ -2260,14 +2260,29 @@ __forceinline__ __device__ void hs64_reduce_head_max(
         const int col = (group / 2) * 32 + warp_n * 16 + (group % 2) * 8 + (lane % 4) * 2;
         float first = fmaxf(scores(i), scores(i + 2));
         float second = fmaxf(scores(i + 1), scores(i + 3));
-        #pragma unroll
-        for (int delta = 4; delta <= 16; delta *= 2) {
-            first = fmaxf(first, __shfl_xor_sync(0xffffffffu, first, delta));
-            second = fmaxf(second, __shfl_xor_sync(0xffffffffu, second, delta));
-        }
-        if (lane < 4) {
-            wg_partials[warp_m * cols + col] = first;
-            wg_partials[warp_m * cols + col + 1] = second;
+        if constexpr (kHs64PrefillGroupedQueries<T>) {
+            // Partners differing in lane bit 2 own adjacent columns. Exchange
+            // one operand, keeping the same fmax order as the two-column tree.
+            const bool odd = (lane & 4) != 0;
+            const float peer = __shfl_xor_sync(0xffffffffu, odd ? first : second, 4);
+            float value = odd ? fmaxf(peer, second) : fmaxf(first, peer);
+            #pragma unroll
+            for (int delta = 8; delta <= 16; delta *= 2) {
+                value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, delta));
+            }
+            if (lane < 8) {
+                wg_partials[warp_m * cols + col + int(odd)] = value;
+            }
+        } else {
+            #pragma unroll
+            for (int delta = 4; delta <= 16; delta *= 2) {
+                first = fmaxf(first, __shfl_xor_sync(0xffffffffu, first, delta));
+                second = fmaxf(second, __shfl_xor_sync(0xffffffffu, second, delta));
+            }
+            if (lane < 4) {
+                wg_partials[warp_m * cols + col] = first;
+                wg_partials[warp_m * cols + col + 1] = second;
+            }
         }
     }
 }
@@ -5772,7 +5787,7 @@ __forceinline__ __device__ void hs64_attention(
         }();
         if constexpr (kHs64PrefillGroupedQueries<T>) {
             if constexpr (!T::kMultiPrefillHeadTiles) {
-                if constexpr (kPersistentQueries) {
+                if constexpr (kPersistentQueries || kHs64StoreHeadMax<T>) {
                     // Balanced contiguous ranges keep the next-Q pipeline
                     // active across every row owned by the resident CTA.
                     const int grid = static_cast<int>(gridDim.x);
@@ -5789,14 +5804,14 @@ __forceinline__ __device__ void hs64_attention(
                     end_idx = begin_idx + 2 +
                         (static_cast<int>(blockIdx.x) < four_query_ctas);
                 } else {
-                // The launch rounds toward full CU waves and bounds the grid
-                // so each CTA owns two or three contiguous queries.
-                const int three_query_ctas = params.b -
-                    (kHs64PrefillQueriesPerCta - 1) * static_cast<int>(gridDim.x);
-                begin_idx = static_cast<int>(blockIdx.x) * (kHs64PrefillQueriesPerCta - 1) +
-                    min(static_cast<int>(blockIdx.x), three_query_ctas);
-                end_idx = begin_idx + kHs64PrefillQueriesPerCta - 2 +
-                    (static_cast<int>(blockIdx.x) < three_query_ctas);
+                    // The launch rounds toward full CU waves and bounds the grid
+                    // so each CTA owns two or three contiguous queries.
+                    const int three_query_ctas = params.b -
+                        (kHs64PrefillQueriesPerCta - 1) * static_cast<int>(gridDim.x);
+                    begin_idx = static_cast<int>(blockIdx.x) * (kHs64PrefillQueriesPerCta - 1) +
+                        min(static_cast<int>(blockIdx.x), three_query_ctas);
+                    end_idx = begin_idx + kHs64PrefillQueriesPerCta - 2 +
+                        (static_cast<int>(blockIdx.x) < three_query_ctas);
                 }
             } else {
                 begin_idx = static_cast<int>(blockIdx.x) * kHs64PrefillQueriesPerCta;
@@ -7281,7 +7296,7 @@ static void run_flash_sparse_decode_wg_kernel_hs64_arch(
 }
 
 template<int HeadDim, int Arch, bool GroupQueries, bool MultiHeadTiles, bool StoreHeadMax = false>
-static void launch_sparse_prefill_hs64(SparsePrefillParams &params) {
+static void launch_sparse_prefill_hs64(SparsePrefillParams &params, int query_grid = 0) {
     using Base = Hs64PrefillTraits<HeadDim, Arch, GroupQueries, MultiHeadTiles>;
     using T = std::conditional_t<StoreHeadMax, Hs64HeadMaxPrefillTraits<Base>, Base>;
 
@@ -7300,8 +7315,8 @@ static void launch_sparse_prefill_hs64(SparsePrefillParams &params) {
         : params.s_q;
     if constexpr (kHs64PrefillGroupedQueries<T> && !MultiHeadTiles) {
         // Distribute a partial wave without discarding grouped-query overlap.
-        const int sm_count = get_num_sm(get_current_device());
-        grid_q = hs64_grouped_prefill_grid_q(params.s_q, sm_count);
+        grid_q = query_grid > 0 ? query_grid
+            : hs64_grouped_prefill_grid_q(params.s_q, get_num_sm(get_current_device()));
     }
     const int grid_h = MultiHeadTiles ? params.h_q / T::kBlockM : 1;
     kernel<<<dim3(grid_q, grid_h), T::NUM_THREADS, smem_size, params.stream>>>(params);
@@ -7335,6 +7350,24 @@ static void launch_sparse_prefill_hs64_four_queries(SparsePrefillParams &params)
 template<int HeadDim, int Arch>
 void run_flash_sparse_prefill_fwd_hs64(SparsePrefillParams &params) {
     if constexpr (Arch == 89 && HeadDim == 512) {
+        // MiMo Verify4 at 32 requests per rank. Only specialize the measured
+        // candidate layouts. Each CTA still consumes complete queries in KV order.
+        if (params.s_q == 128 && params.h_q == 64 && params.h_kv == 1 && params.d_v == 512 &&
+            (params.topk == 8320 || params.topk == 2176) &&
+            sparse_decode_hs64_cache_range_supported(params.s_kv, 1, HeadDim, params.stride_kv_s_kv)) {
+            if (params.head_max != nullptr && params.topk == 8320) {
+                // One CTA per query, retaining grouped staging for the head maxima.
+                launch_sparse_prefill_hs64<HeadDim, Arch, true, false, true>(params, params.s_q);
+                return;
+            }
+            if (params.head_max == nullptr) {
+                // Short layers use 24 three-query CTAs and 28 two-query CTAs.
+                // The first long layer uses the usual wave-aligned grouping.
+                launch_sparse_prefill_hs64<HeadDim, Arch, true, false>(
+                    params, params.topk == 2176 ? 52 : 0);
+                return;
+            }
+        }
         if (params.head_max != nullptr) {
             launch_sparse_prefill_hs64<HeadDim, Arch, false, false, true>(params);
             return;
