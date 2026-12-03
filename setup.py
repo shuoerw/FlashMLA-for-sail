@@ -22,7 +22,6 @@ def append_hgcc_threads(hgcc_extra_args):
 def get_sources():
     sources = [
         "csrc/api/api.cpp",
-        "csrc/ppu/prefill/sparse/sparse_indices.cu",
         "csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp",
         "csrc/ppu/sparse/fused_v41_projection.cu",
         "csrc/ppu/prefill/sparse/native_fp8.cu",
