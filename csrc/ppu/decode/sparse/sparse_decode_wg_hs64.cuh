@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <type_traits>
 #include <hggc_runtime.h>
+#include <ATen/ops/empty.h>
 #include <hggc_pipeline.h>
 
 #include <cute/tensor.hpp>
@@ -967,6 +968,19 @@ __forceinline__ __device__ void warpgroup_cooperative_qkt_gemm(
         };
 
         qkt_gemm_low();
+    } else if constexpr (PHASE_IDX == 7) {
+        // A resumed even tile is a steady-state QK. A fresh prolog would
+        // instead add the high half first, changing FP32 reduction order.
+        static_assert(T::kUseEvenHighBank && LOCAL_LOW_GROUP);
+        __pipeline_wait_prior(0);
+        cutlass::arch::NamedBarrier::sync(
+            256, static_cast<cutlass::arch::ReservedNamedBarriers>(6));
+        qkt_gemm_low();
+        QKT_GEMM_ONE_TILE(4);
+        QKT_GEMM_ONE_TILE(5);
+        QKT_GEMM_ONE_TILE(6);
+        QKT_GEMM_ONE_TILE(7);
+        cur_phase ^= 1u;
     } else if constexpr (PHASE_IDX == 1 || PHASE_IDX == 3) {
         // PHASE-1 computes the full WG1 QK. PHASE-3 computes only its high
         // half so independent PV/copy work can be woven before the low half.
@@ -5682,12 +5696,23 @@ __forceinline__ __device__ void wg1_subroutine(
 
 }
 
-// Both APIs express masking through their sparse indices. Prefill assigns
-// one query per CTA; decode uses the split-KV scheduler described below.
-template<typename T, bool ALLOW_EXTRA>
+// With a partial last wave, a few CTAs own one extra query each.
+// Process a prefix of the first split queries of each such CTA together.
+struct Hs64PrefixPlan {
+    int heavy_rows;  // Total queries per CTA on the long path.
+    int split;       // Number of queries shortened per long CTA.
+    int tail;        // Number of long CTAs.
+    int cut_pairs;   // One pair contains two 64-position KV tiles.
+};
+
+// Keep 64 output fragments and two softmax sums per lane, plus 64 maxima.
+constexpr int kHs64StateFloats = 512 * (64 + 2) + 64;
+enum class Hs64Phase { Full, Prefix, Resume };
+
+template<typename T, bool ALLOW_EXTRA, Hs64Phase Phase = Hs64Phase::Full>
 __forceinline__ __device__ void hs64_attention(
     const Flash_fwd_mla_params &params, float *max_logits_ptr = nullptr,
-    cutlass::bfloat16_t *head_max = nullptr) {
+    cutlass::bfloat16_t *head_max = nullptr, float *states = nullptr, Hs64PrefixPlan balance = {}) {
     // grid shape: [
     // 	seqlen_q_ori,
     // 	ngroups / BLOCK_SIZE_M (decode requires one KV head),
@@ -5787,7 +5812,12 @@ __forceinline__ __device__ void hs64_attention(
         }();
         if constexpr (kHs64PrefillGroupedQueries<T>) {
             if constexpr (!T::kMultiPrefillHeadTiles) {
-                if constexpr (kPersistentQueries || kHs64StoreHeadMax<T>) {
+                if constexpr (Phase == Hs64Phase::Prefix) {
+                    // Dense scratch index, potentially non-contiguous query indices.
+                    const int slot = static_cast<int>(blockIdx.x);
+                    const int owner = slot / balance.split;
+                    begin_idx = end_idx = slot + owner * (balance.heavy_rows - balance.split);
+                } else if constexpr (Phase == Hs64Phase::Resume || kPersistentQueries || kHs64StoreHeadMax<T>) {
                     // Balanced contiguous ranges keep the next-Q pipeline
                     // active across every row owned by the resident CTA.
                     const int grid = static_cast<int>(gridDim.x);
@@ -5979,7 +6009,7 @@ __forceinline__ __device__ void hs64_attention(
             }
         }
         const int total_k = seqlen_kpad + cute::round_up(extra_seqlen_k, kBlockN * 2);
-        const int start_block_idx = kFixedPrefillBlocks != 0 ? 0
+        int start_block_idx = kFixedPrefillBlocks != 0 ? 0
             : (batch_idx == begin_idx ? begin_seqlen / kBlockN : 0);
         int end_block_idx = batch_idx == end_idx
             ? cute::round_up(end_seqlen, kBlockN * 2) / kBlockN
@@ -5988,6 +6018,20 @@ __forceinline__ __device__ void hs64_attention(
             end_block_idx = kFixedPrefillBlocks;
         else if constexpr (T::kIsPrefill || kPackedMain<T> != 0 || kHs64FusedDirectQueries<T>)
             end_block_idx = total_k / kBlockN;
+        float *state = nullptr;
+        if constexpr (Phase == Hs64Phase::Prefix) {
+            state = states + kHs64StateFloats * static_cast<int>(blockIdx.x);
+            end_block_idx = min(end_block_idx, balance.cut_pairs * 2);
+        } else if constexpr (Phase == Hs64Phase::Resume) {
+            const int owner = static_cast<int>(blockIdx.x);
+            const int row = batch_idx - begin_idx;
+            // Short or fully masked rows use the original prolog.
+            if (owner < balance.tail && row < balance.split && end_block_idx > balance.cut_pairs * 2) {
+                state = states + kHs64StateFloats * (owner * balance.split + row);
+                start_block_idx = balance.cut_pairs * 2;
+            }
+        }
+
         const bool is_no_split = T::kIsPrefill || kPackedMain<T> != 0 || kHs64FusedDirectQueries<T> ||
             (start_block_idx == 0 && end_block_idx == (total_k / kBlockN));
 
@@ -6228,7 +6272,8 @@ __forceinline__ __device__ void hs64_attention(
         // Initialize the CTA-owned softmax max state before the existing prolog
         // barrier so both warpgroups observe it before entering the mainloop.
         if (threadIdx.x < size(sM)) {
-            sM[threadIdx.x] = MAX_INIT_VAL_SM;
+            sM[threadIdx.x] = (Phase == Hs64Phase::Resume && start_block_idx != 0)
+                ? state[66 * 512 + tidx] : MAX_INIT_VAL_SM;
         }
 
         // CTA-wide barrier after prolog loads and sM initialization.
@@ -6252,6 +6297,15 @@ __forceinline__ __device__ void hs64_attention(
 
         // Clear buffers
         cute::fill(rO, 0.);
+        if constexpr (Phase == Hs64Phase::Resume) {
+            if (start_block_idx) {
+                static_assert(decltype(size(rO))::value == 64);
+                CUTLASS_PRAGMA_UNROLL
+                for (int i = 0; i < 64; ++i) rO(i) = state[512 * i + tidx];
+                rL[0] = state[64 * 512 + tidx];
+                rL[1] = state[65 * 512 + tidx];
+            }
+        }
         if constexpr (!kWaitQBeforePrologBarrier) {
             while(!cutlass::arch::test_wait(barrier_Q, cur_phase_Q, 1)) {
                 kernel_sleep_ns();
@@ -6477,7 +6531,11 @@ __forceinline__ __device__ void hs64_attention(
 
                 cute::clear(rP0);
 
-                warpgroup_cooperative_qkt_gemm<T, 1, false, true>(sQ, cur_sK0, cur_sK0, rP0, rQ8, rQ6, rQ4, rQlow0, barriers_K0, cur_phase_K0, idx_in_warpgroup);
+                if (Phase == Hs64Phase::Resume && start_block_idx != 0) {
+                    warpgroup_cooperative_qkt_gemm<T, 7, false, true>(sQ, cur_sK0, cur_sK0, rP0, rQ8, rQ6, rQ4, rQlow0, barriers_K0, cur_phase_K0, idx_in_warpgroup);
+                } else {
+                    warpgroup_cooperative_qkt_gemm<T, 1, false, true>(sQ, cur_sK0, cur_sK0, rP0, rQ8, rQ6, rQ4, rQlow0, barriers_K0, cur_phase_K0, idx_in_warpgroup);
+                }
 
             }
 
@@ -6703,6 +6761,17 @@ __forceinline__ __device__ void hs64_attention(
             LAUNCH_WG1_SUBROUTINE(T, false, true, false);
         }
 
+        if constexpr (Phase == Hs64Phase::Prefix) {
+            // Save both lane-local sums before the first shuffle. No merge,
+            // reciprocal, workgroup reduction or BF16 conversion at this cut.
+            __syncthreads();
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < 64; ++i) state[512 * i + tidx] = rO(i);
+            state[64 * 512 + tidx] = rL[0];
+            state[65 * 512 + tidx] = rL[1];
+            if (tidx < 64) state[66 * 512 + tidx] = sM[tidx];
+            return;
+        }
         // Reduce rL across threads within the same warp
         if constexpr (!kSharedPairMax) {
             rL[0] += __shfl_xor_sync(0xffffffff, rL[0], 1);
@@ -7125,9 +7194,9 @@ flash_sparse_decode_wg_kernel_hs64(__grid_constant__ const Flash_fwd_mla_params 
     hs64_attention<T, ALLOW_EXTRA>(params);
 }
 
-template<typename T>
-__global__ void __launch_bounds__(T::NUM_THREADS, 1, 1)
-flash_sparse_prefill_fwd_hs64(__grid_constant__ const SparsePrefillParams params) {
+template<typename T, Hs64Phase Phase>
+__forceinline__ __device__ void prefill_hs64_impl(
+    const SparsePrefillParams &params, float *states = nullptr, Hs64PrefixPlan balance = {}) {
 #if ACOMPUTE_VERSION == 10000
     if constexpr (T::kArch == 80) {
 #else
@@ -7163,9 +7232,29 @@ flash_sparse_prefill_fwd_hs64(__grid_constant__ const SparsePrefillParams params
     p.o_batch_stride = p.seqlen_q * T::kHeadDimV;
     p.o_row_stride = T::kHeadDimV;
     p.indices_batch_stride = params.stride_indices_s_q;
-    hs64_attention<T, false>(p, static_cast<float *>(params.max_logits),
-                             static_cast<cutlass::bfloat16_t *>(params.head_max));
+    hs64_attention<T, false, Phase>(p, static_cast<float *>(params.max_logits),
+                             static_cast<cutlass::bfloat16_t *>(params.head_max), states, balance);
     }
+}
+
+template<typename T>
+__global__ void __launch_bounds__(T::NUM_THREADS, 1, 1)
+flash_sparse_prefill_fwd_hs64(__grid_constant__ const SparsePrefillParams params) {
+    prefill_hs64_impl<T, Hs64Phase::Full>(params);
+}
+
+template<typename T>
+__global__ void __launch_bounds__(T::NUM_THREADS, 1, 1)
+flash_sparse_prefix_hs64(__grid_constant__ const SparsePrefillParams params,
+                         float *states, Hs64PrefixPlan balance) {
+    prefill_hs64_impl<T, Hs64Phase::Prefix>(params, states, balance);
+}
+
+template<typename T>
+__global__ void __launch_bounds__(T::NUM_THREADS, 1, 1)
+flash_sparse_resume_hs64(__grid_constant__ const SparsePrefillParams params,
+                         float *states, Hs64PrefixPlan balance) {
+    prefill_hs64_impl<T, Hs64Phase::Resume>(params, states, balance);
 }
 
 template<typename T, bool AllowExtra>
@@ -7347,10 +7436,35 @@ static void launch_sparse_prefill_hs64_four_queries(SparsePrefillParams &params)
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
+template<bool StoreHeadMax>
+static void launch_balanced_prefill_hs64(SparsePrefillParams &params, int num_cus, Hs64PrefixPlan balance) {
+    using Base = Hs64PrefillTraits<512, 89, true, false>;
+    using Raw = std::conditional_t<StoreHeadMax, Hs64HeadMaxPrefillTraits<Base>, Base>;
+    using T = Hs64KvOffsetTraits<Raw, uint32_t>;
+    static_assert(T::NUM_THREADS == 512 && T::kBlockM == 64 && T::kBlockN == 64);
+    constexpr size_t bytes = std::max(sizeof(typename T::SharedMemoryPlan),
+                                      sizeof(typename T::SharedMemoryOutPut));
+    auto first = &flash_sparse_prefix_hs64<T>;
+    auto last = &flash_sparse_resume_hs64<T>;
+    hggcFuncSetAttribute(first, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    hggcFuncSetAttribute(last, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes);
+
+    // The API passes PyTorch's current stream. The allocator owns the storage
+    // for both launches, including its lifetime across graph replays.
+    const int slots = balance.tail * balance.split;
+    auto scratch = at::empty({slots, kHs64StateFloats},
+        at::TensorOptions().dtype(at::kFloat).device(at::kCUDA, get_current_device()));
+    float *states = scratch.data_ptr<float>();
+    first<<<slots, T::NUM_THREADS, bytes, params.stream>>>(params, states, balance);
+    CHECK_CUDA_KERNEL_LAUNCH();
+    last<<<num_cus, T::NUM_THREADS, bytes, params.stream>>>(params, states, balance);
+    CHECK_CUDA_KERNEL_LAUNCH();
+}
+
 template<int HeadDim, int Arch>
 void run_flash_sparse_prefill_fwd_hs64(SparsePrefillParams &params) {
     if constexpr (Arch == 89 && HeadDim == 512) {
-        // Verify4 with 32 requests per rank. Each CTA consumes full queries in KV order.
+        // MiMo Verify4. Both launch policies preserve the KV order of each query.
         constexpr int kVerifyRows = 32 * 4;
         constexpr int kLongCandidates = 8192 + 128;
         constexpr int kShortCandidates = 2048 + 128;
@@ -7358,14 +7472,43 @@ void run_flash_sparse_prefill_fwd_hs64(SparsePrefillParams &params) {
         const bool single_kv = params.h_q == 64 && params.h_kv == 1 && params.d_v == HeadDim;
         const bool long_layer = params.topk == kLongCandidates;
         const bool short_layer = params.topk == kShortCandidates && !params.head_max;
-        if (single_kv && params.s_q == kVerifyRows && (long_layer || short_layer) &&
-            sparse_decode_hs64_cache_range_supported(params.s_kv, 1, HeadDim, params.stride_kv_s_kv)) {
+        // The two/three-query grid fits two waves on M890P. Head-max
+        // launches one CTA per row, so it can keep grouped staging through M256.
+        constexpr int kM890CUs = 39;
+        constexpr int kTwoWaveRows = 2 * kM890CUs * kHs64PrefillQueriesPerCta;
+        const int grouped_limit = params.head_max ? 256 : kTwoWaveRows;
+        const bool eligible = single_kv && (long_layer || short_layer) &&
+            sparse_decode_hs64_cache_range_supported(params.s_kv, 1, HeadDim, params.stride_kv_s_kv);
+        const int rows = params.s_q;
+        const int num_cus = eligible ? get_num_sm(get_current_device()) : 0;
+        if (num_cus == kM890CUs && rows >= kVerifyRows && rows <= 256 && rows % 4 == 0) {
+            const int tail = rows % num_cus;
+            const int heavy_rows = rows / num_cus + 1;
+            const int split = tail ? std::min(heavy_rows, num_cus / tail) : 0;
+            if (split >= 2) {
+                // Share one extra query over 'split' prefixes. Round to a
+                // tile pair with a small upward bias and allow one pair for the restart.
+                const int pairs = params.topk / 128;
+                const int cut_pairs = (pairs + (split + 1) / 2) / split + 1;
+                const Hs64PrefixPlan balance{heavy_rows, split, tail, cut_pairs};
+                if (params.head_max)
+                    launch_balanced_prefill_hs64<true>(params, num_cus, balance);
+                else
+                    launch_balanced_prefill_hs64<false>(params, num_cus, balance);
+                return;
+            }
+        }
+        const bool grouped_rows = rows == kVerifyRows ||
+            (rows > kVerifyRows && rows <= grouped_limit && num_cus == kM890CUs &&
+             (rows % 16 == 0 || (rows >= 148 && rows <= 156 && rows % 4 == 0)));
+        if (eligible && grouped_rows) {
             if (params.head_max) {
                 // One CTA per query retains grouped staging for head maxima.
-                launch_sparse_prefill_hs64<HeadDim, Arch, true, false, true>(params, kVerifyRows);
+                launch_sparse_prefill_hs64<HeadDim, Arch, true, false, true>(params, params.s_q);
             } else {
-                // Zero selects the usual wave-aligned grouping for long layers.
-                launch_sparse_prefill_hs64<HeadDim, Arch, true, false>(params, short_layer ? kShortGrid : 0);
+                // The default grid caps the CTA count at floor(s_q / 2).
+                const int grid = short_layer && params.s_q == kVerifyRows ? kShortGrid : 0;
+                launch_sparse_prefill_hs64<HeadDim, Arch, true, false>(params, grid);
             }
             return;
         }

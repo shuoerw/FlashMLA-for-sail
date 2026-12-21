@@ -61,16 +61,22 @@ python setup.py install
 
 ## MiMo Verify4 on M890P
 
-The native BF16 `flash_mla_sparse_fwd` dispatcher selects grouped HS64
-scheduling for 128 query rows (32 requests × 4 positions), 64 query heads,
-one shared KV head, D512 and a cache addressable by 32-bit offsets.
-Each query keeps its own candidate order, valid length and output.
+The native BF16 `flash_mla_sparse_fwd` path targets 64 query heads, one
+shared KV head, D512 and a cache addressable with 32-bit offsets. It
+supports 8320 candidates with or without head maxima and 2176 candidates
+without head maxima.
 
-| Candidate width | Head maxima requested | Query grid |
-| --- | --- | --- |
-| 8320 | No | Wave-aligned grouping, 64 CTAs on the tested M890P |
-| 8320 | Yes | 128 CTAs, paired lanes reduce adjacent columns |
-| 2176 | No | 52 CTAs, 24 handling three queries and 28 handling two |
+On the 39-CU M890P, Verify4 batches of 32 through 64 requests can leave a
+short final wave. For a remainder of 1–19 query rows, a prefix kernel
+starts part of the work on the busiest CTAs. The second kernel resumes
+at a KV tile-pair boundary from FP32 accumulators, lane-local sums and
+head maxima. Short or fully masked rows start normally. This preserves
+the candidate order, reduction order and BF16 rounding of each query.
+The scratch tensor is allocated on the caller's stream at graph capture.
+
+Otherwise the grouped path assigns full queries to CTAs. Head maxima
+use one CTA per query with a paired-lane reduction. The short layer at
+128 rows uses 52 CTAs, with 24 handling three queries and 28 handling two.
 
 Other layouts retain upstream dispatch. Pass the existing BF16
 `head_max_out` buffer to reuse raw QK scores for reranking. The caller still

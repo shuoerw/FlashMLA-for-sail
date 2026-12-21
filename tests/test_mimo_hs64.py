@@ -11,32 +11,33 @@ def _bits(tensor):
     return tensor.contiguous().view(dtype)
 
 
+@pytest.mark.parametrize("rows", range(128, 257, 4))
 @pytest.mark.parametrize("width,store_max", [(8320, False), (8320, True), (2176, False)])
 @pytest.mark.parametrize("strided", [False, True])
 @torch.inference_mode()
-def test_mimo_hs64_graph(width, store_max, strided):
+def test_mimo_hs64_graph(rows, width, store_max, strided):
     if not torch.cuda.is_available() or "M890" not in torch.cuda.get_device_name():
         pytest.skip("requires an M890P")
     torch.manual_seed(512)
-    q = torch.randn(128, 64, 512, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(rows, 64, 512, device="cuda", dtype=torch.bfloat16)
     kv = torch.randn(4096, 1, 1024 if strided else 512, device="cuda", dtype=q.dtype)[..., :512]
-    ids = torch.randint(4096, (128, 1, width), dtype=torch.int32, device="cuda")
-    lengths = torch.full((128,), width, device="cuda", dtype=torch.int32)
+    ids = torch.randint(4096, (rows, 1, width), dtype=torch.int32, device="cuda")
+    lengths = torch.full((rows,), width, device="cuda", dtype=torch.int32)
     sink = torch.randn(64, device="cuda") if strided else None
 
-    def forward(rows):
-        head_max = q.new_empty((q[rows].size(0), width)) if store_max else None
+    def forward(chunk):
+        head_max = q.new_empty((q[chunk].size(0), width)) if store_max else None
         outputs = flash_mla_sparse_fwd(
-            q[rows], kv, ids[rows], 512**-0.5, topk_length=lengths[rows],
+            q[chunk], kv, ids[chunk], 512**-0.5, topk_length=lengths[chunk],
             attn_sink=sink, head_max_out=head_max,
         )
         return list(outputs) + ([head_max] if store_max else [])
 
     def check(outputs):
-        # Two 64-row calls use the ungrouped upstream path on the same inputs.
-        halves = [forward(slice(0, 64)), forward(slice(64, 128))]
+        # Chunks of at most 64 rows use the ungrouped reference path.
+        chunks = [forward(slice(i, i + 64)) for i in range(0, rows, 64)]
         for i, actual in enumerate(outputs):
-            expected = torch.cat([half[i] for half in halves])
+            expected = torch.cat([chunk[i] for chunk in chunks])
             if i == 3:
                 valid = torch.arange(width, device="cuda")[None, :] < lengths[:, None]
                 actual, expected = actual[valid], expected[valid]
@@ -46,11 +47,23 @@ def test_mimo_hs64_graph(width, store_max, strided):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         outputs = forward(slice(None))
+    # Exercise both sides of a resumed KV pair, including all owner
+    # boundaries when some queries per CTA have no prefix.
+    cus = torch.cuda.get_device_properties(q.device).multi_processor_count
+    tail = rows % cus
+    split = min(rows // cus + 1, cus // tail) if tail else 0
+    if split >= 2:
+        cut = 128 * ((width // 128 + (split + 1) // 2) // split + 1)
+        edge = [0, 1, 63, 64, 127, 128, cut - 1, cut, cut + 1, width]
+        lengths.copy_(lengths.new_tensor((edge * (rows // len(edge) + 1))[:rows]))
+        graph.replay()
+        check(outputs)
+        lengths.fill_(width)
     for case in range(6 if store_max else 3):
         if case == 1:
             ids[:, :, 11::23] = -1
             ids[:, :, 13::51] = kv.size(0)
-            lengths.copy_(torch.arange(128, device="cuda", dtype=torch.int32) * (width // 128))
+            lengths.copy_(torch.arange(rows, device="cuda", dtype=torch.int32) * (width // rows))
         elif case == 2:
             q.neg_()
             lengths[::2] = 0
