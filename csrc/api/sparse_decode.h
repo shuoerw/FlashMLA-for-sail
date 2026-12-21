@@ -248,7 +248,7 @@ sparse_attn_decode_interface(
         auto tile_scheduler_metadata_t = torch::empty({num_sm_parts, TileSchedulerMetaDataSize}, options);
         auto num_splits_t = torch::empty({batch_size + 1}, options);
 
-        auto meta_stream = at::cuda::getCurrentCUDAStream().stream();
+        auto meta_stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
         Mla_metadata_params meta_params = {};
         meta_params.seqlens_k_ptr = nullptr;
         meta_params.tile_scheduler_metadata_ptr = tile_scheduler_metadata_t.data_ptr<int>();
@@ -445,7 +445,7 @@ sparse_attn_decode_interface(
     params.extra_page_block_size = extra_kv.has_value() ? extra_kv->size(1) : 0;
     params.extra_topk = extra_indices.has_value() ? (int)extra_indices->size(-1) : -1;
 
-    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
     // export PPU_LIB_SHOW_PARAMS=1
     ppu::fmha::FmhaProfParam fmha_prof_params;
     if (ppu::fmha::ProfilingInterface::Instance().get_op_info()) {

@@ -6,7 +6,7 @@
 #pragma once
 
 #include <c10/cuda/CUDAException.h>
-#include <ATen/cuda/CUDAContext.h>
+#include "torch211_device_context.h"
 
 #include "cute/tensor.hpp"
 

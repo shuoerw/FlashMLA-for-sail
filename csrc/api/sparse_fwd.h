@@ -93,7 +93,7 @@ sparse_attn_prefill_impl(
         (void*)max_logits.data_ptr(),
         (void*)lse.data_ptr(),
 
-        at::cuda::getCurrentCUDAStream().stream()
+        reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream())
     };
     if (head_max.has_value()) {
         TORCH_CHECK(cc_minor >= 9 && h_q == 64 && h_kv == 1 &&

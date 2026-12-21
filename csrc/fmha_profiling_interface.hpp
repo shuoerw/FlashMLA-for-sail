@@ -5,6 +5,7 @@
 #include <hgtx3/hgToolsExt.h>
 #include <string>
 #include <iostream>
+#include <iomanip>
 
 namespace ppu {
 namespace fmha {

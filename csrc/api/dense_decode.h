@@ -32,7 +32,7 @@ dense_attn_decode_interface(
     const bool qkv_fp8 = (q.dtype() == torch::kFloat8_e4m3fn && kcache.dtype() == torch::kFloat8_e4m3fn);
     // ========== Phase 1: Lazy metadata ==========
     if (!tile_scheduler_metadata.has_value()) {
-        auto stream = at::cuda::getCurrentCUDAStream().stream();
+        auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
         const auto sizes = q.sizes();
         const int batch_size = sizes[0];
         const int seqlen_q_ori = sizes[1];
@@ -214,7 +214,7 @@ dense_attn_decode_interface(
     params.extra_page_block_size = 0;
     params.extra_topk = -1;
 
-    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
     // export PPU_LIB_SHOW_PARAMS=1
     ppu::fmha::FmhaProfParam fmha_prof_params;
     if (ppu::fmha::ProfilingInterface::Instance().get_op_info()) {

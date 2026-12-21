@@ -4,12 +4,24 @@
  ******************************************************************************/
 #pragma once
 
+#if defined(__CUDACC__) || defined(__HGGCCC__)
+#include "torch211_host_tensor.h"
+#include <cutlass/fast_math.h>
+#include <cutlass/numeric_types.h>
+#else
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
-#include <cutlass/fast_math.h>
-#include <cutlass/numeric_types.h>
+// Host dispatch only uses type identities and integer ceiling division.
+// Keep native PPU half headers out of Torch's CUDA-compatible host unit.
+namespace cutlass {
+struct half_t;
+struct bfloat16_t;
+struct float_e4m3_t;
+template <class T> constexpr T ceil_div(T a, T b) { return (a + b - 1) / b; }
+}
+#endif
 #include <algorithm>
 #include <limits>
 #include <optional>
@@ -17,12 +29,15 @@
 #include "kerutils/host/host.h"
 #include "kerutils/host/hardware_info.h"
 #include "fmha_profiling_interface.hpp"
+#if !defined(__CUDACC__) && !defined(__HGGCCC__)
 #include "kerutils/supplemental/torch_tensors.h"
+#endif
 
 #define CHECK_DEVICE(x) TORCH_CHECK(x.is_cuda(), #x " must be on CUDA")
 #define CHECK_SHAPE(x, ...) TORCH_CHECK(x.sizes() == torch::IntArrayRef({__VA_ARGS__}), #x " must have shape (" #__VA_ARGS__ ")")
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
 
+#if !defined(__CUDACC__) && !defined(__HGGCCC__)
 inline bool resolve_v41_float_kv(const at::Tensor& kv, const std::optional<at::Tensor>& extra_kv) {
     const auto dtype = kv.scalar_type();
     // A byte view carries no encoding. Use the extra cache dtype when it
@@ -38,6 +53,7 @@ inline bool resolve_v41_float_kv(const at::Tensor& kv, const std::optional<at::T
     }
     return float_kv;
 }
+#endif
 
 static bool use_cross_cut(int num_heads_per_head_k, int batch_size) {
     if (!is_sm89_or_newer()) {

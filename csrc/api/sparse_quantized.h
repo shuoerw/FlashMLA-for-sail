@@ -260,7 +260,7 @@ struct Request {
         p.qbf = q.scalar_type() == torch::kBFloat16;
         p.qst = q.stride(0);
         p.qsh = q.stride(1);
-        p.stream = at::cuda::getCurrentCUDAStream();
+        p.stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
         p.lse_queries = lse_queries;
         const auto *properties = at::cuda::getCurrentDeviceProperties();
         p.compute_units = properties->multiProcessorCount;

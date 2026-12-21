@@ -91,21 +91,33 @@ if not os.path.exists(dir_actlize):
         raise EnvironmentError("setup dependencies FAILED: " + repr(e))
 
 cc_flag = []
-cc_flag.append("-arch=ppu_10")
-cc_flag.append("-arch=ppu_15")
+# Torch's PPU CUDA wrapper expects SM targets and translates them to PPU ISAs.
+for arch in os.getenv("FLASHMLA_PPU_ARCHS", "sm_80,sm_89").split(","):
+    arch = arch.strip()
+    if arch not in ("sm_80", "sm_89", "ppu_10", "ppu_15"):
+        raise ValueError(f"Unsupported PPU target {arch!r}")
+    cc_flag.append("-arch=" + arch)
 
 cxx_args = ["-O3", "-std=c++17", "-DNDEBUG", "-Wno-deprecated-declarations"]
+native_runtime_header = str(Path(this_dir) / "csrc" / "torch211_runtime_compat.h")
+cxx_args += ["-include", native_runtime_header]
 
 ext_modules = []
 ext_modules.append(
     CUDAExtension(
         name="flash_mla_cuda",
         sources=get_sources(),
-        libraries=['hggc'],
+        libraries=['hggc', 'hggcrt1'],
+        library_dirs=[str(Path(os.environ.get('PPU_SDK', '/usr/local/PPU_SDK')) / 'lib')],
         extra_compile_args={
             "cxx": cxx_args + get_features_args(),
             "nvcc": append_hgcc_threads(
                 [
+                    "-include", native_runtime_header,
+                    "-U__CUDA_NO_HALF_OPERATORS__",
+                    "-U__CUDA_NO_HALF_CONVERSIONS__",
+                    "-U__CUDA_NO_HALF2_OPERATORS__",
+                    "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
                     "-O3",
                     "-std=c++17",
                     "-DNDEBUG",
@@ -141,6 +153,8 @@ ext_modules.append(
             ) + get_features_args(),
         },
         include_dirs=[
+            Path(os.environ.get("CUDA_HOME", "/usr/local/PPU_SDK/CUDA_SDK")) / "include" / "cccl",
+            Path(os.environ.get("PPU_SDK", "/usr/local/PPU_SDK")) / "include",
             Path(this_dir) / "csrc",
             Path(this_dir) / "csrc" / "actlize" / "include",
             Path(this_dir) / "csrc" / "api",

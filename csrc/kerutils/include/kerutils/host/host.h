@@ -5,7 +5,7 @@
 #pragma once
 
 #include <hggc_runtime.h>
-#include <ATen/cuda/CUDAContext.h>
+#include "torch211_device_context.h"
 
 #include "kerutils/common/common.h"
 

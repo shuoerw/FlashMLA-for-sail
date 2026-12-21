@@ -85,7 +85,11 @@ hooks or mode flags are required. Remove legacy overrides before restarting
 workers and recapturing CUDA Graphs.
 
 Initialize the pinned Actlize submodule and rebuild the native extension
-before running the bitwise regression on an M890P.
+before running the bitwise regression on an M890P. With Torch 2.11 and
+the PPU SDK 2.2 CUDA wrapper, set `CUDA_HOME=$PPU_SDK/CUDA_SDK`,
+leave `PYTORCH_NVCC` unset and use `FLASHMLA_PPU_ARCHS=sm_89` for a
+single M890P target. Native PPU device types and Torch host types use
+separate includes. The stream remains PyTorch's current stream.
 
 ```bash
 git submodule update --init --recursive

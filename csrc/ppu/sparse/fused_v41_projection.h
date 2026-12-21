@@ -1,7 +1,11 @@
 #pragma once
 
 #include "params.h"
+#if defined(__CUDACC__) || defined(__HGGCCC__)
 #include <cutlass/float8.h>
+#else
+namespace cutlass { struct float_e4m3_t; }
+#endif
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::permute_q_b_proj {
 

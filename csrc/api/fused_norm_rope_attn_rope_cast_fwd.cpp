@@ -127,7 +127,7 @@ Params make_fused_params(
     p.stride_q_s_q = q.stride(0);
     p.n_wv_group = int64_stride_to_int(n_wv_group);
     p.wv_group_size = 8;
-    p.stream = at::cuda::getCurrentCUDAStream().stream();
+    p.stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
     return p;
 }
 
@@ -573,7 +573,7 @@ std::vector<at::Tensor> permute_q_b_proj(
         static_cast<uint64_t>(scale_factors.stride(1)),
         static_cast<fused::permute_q_b_proj::fp8_e4m3*>(weight.data_ptr()),
         static_cast<uint64_t>(weight.stride(0)), sf.data_ptr<int32_t>(),
-        static_cast<uint64_t>(sf.stride(1)), at::cuda::getCurrentCUDAStream().stream()};
+        static_cast<uint64_t>(sf.stride(1)), reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream())};
     fused::permute_q_b_proj::run_permute_q_b_proj_kernel(p);
     return {weight, sf};
 }
@@ -619,7 +619,7 @@ std::vector<at::Tensor> permute_wv_proj(
         static_cast<fused::permute_wv_proj::fp8_e4m3*>(weight.data_ptr()),
         static_cast<uint64_t>(weight.stride(0)), static_cast<uint64_t>(weight.stride(1)),
         channel_wise ? nullptr : sf.data_ptr<int32_t>(), static_cast<uint64_t>(sf.stride(0)),
-        static_cast<uint64_t>(sf.stride(2)), at::cuda::getCurrentCUDAStream().stream()};
+        static_cast<uint64_t>(sf.stride(2)), reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream())};
     fused::permute_wv_proj::run_permute_wv_proj_kernel(p);
     return {weight, sf};
 }

@@ -5,11 +5,9 @@
 
 #pragma once
 
-#include <hggc_fp16.h>
+#include <cstdint>
 #include <hggc_runtime.h>
-#include <ATen/cuda/CUDAContext.h>
-
-#include <hggc_bf16.h>
+#include "torch211_device_context.h"
 
 inline constexpr bool kDefaultV41FloatKv = false;
 

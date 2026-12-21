@@ -18,7 +18,7 @@
 #include <cstdlib>
 #include <type_traits>
 #include <hggc_runtime.h>
-#include <ATen/ops/empty.h>
+#include "torch211_host_tensor.h"
 #include <hggc_pipeline.h>
 
 #include <cute/tensor.hpp>
