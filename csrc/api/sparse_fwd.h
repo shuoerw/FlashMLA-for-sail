@@ -107,8 +107,18 @@ sparse_attn_prefill_impl(
         KU_CHECK_CONTIGUOUS(head_max);
         params.head_max = head_max->data_ptr();
         if (s_q == 0) return {out, max_logits, lse};
-        if (h_q == 128)
-            second_head_max = torch::empty({s_q, topk}, opts);
+        if (h_q == 128 && topk == 8320) {
+            const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+            const int64_t queries = s_q;
+            const int64_t h128_waves = (queries + sms - 1) / sms;
+            const int64_t h64_waves = (2 * queries + sms - 1) / sms;
+            // Relative M890 CTA costs include the head reduction. Prefer head
+            // tiles only when their scheduling-wave advantage covers the merge.
+            constexpr int h64_cost = 100;
+            constexpr int h128_cost = 195;
+            if (h64_waves * h64_cost < h128_waves * h128_cost)
+                second_head_max = torch::empty({s_q, topk}, opts);
+        }
     }
     ppu::fmha::FmhaProfParam fmha_prof_params;
     if (ppu::fmha::ProfilingInterface::Instance().get_op_info()){

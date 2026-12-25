@@ -48,6 +48,13 @@ def reference_head_max(q, kv, indices):
     return torch.stack(result) if result else q.new_empty((0, indices.shape[-1]))
 
 
+def bf16_ulp_distance(first, second):
+    def ordered(tensor):
+        bits = tensor.contiguous().view(torch.int16).to(torch.int32) & 0xffff
+        return torch.where((bits & 0x8000) != 0, (~bits) & 0xffff, bits ^ 0x8000)
+    return (ordered(first) - ordered(second)).abs()
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "requires a PPU device")
 class SparseHeadMaxTest(unittest.TestCase):
     @classmethod
@@ -68,7 +75,12 @@ class SparseHeadMaxTest(unittest.TestCase):
         if options.get("exact", False):
             torch.testing.assert_close(maximum[prefix], expected[prefix], rtol=0, atol=0)
         else:
-            torch.testing.assert_close(maximum[prefix], expected[prefix], rtol=0.008, atol=1e-4)
+            actual, reference = maximum[prefix], expected[prefix]
+            torch.testing.assert_close(torch.isfinite(actual), torch.isfinite(reference))
+            torch.testing.assert_close(torch.isneginf(actual), torch.isneginf(reference))
+            finite = torch.isfinite(reference)
+            if finite.any():
+                self.assertLessEqual(bf16_ulp_distance(actual[finite], reference[finite]).max().item(), 1)
         torch.cuda.synchronize()
 
     def test_exact_head_and_candidate_mapping(self):
@@ -83,9 +95,10 @@ class SparseHeadMaxTest(unittest.TestCase):
                 self.check_case(heads, 10, 8320, ragged=True, strided=True, exact=True)
 
     def test_random_inputs(self):
-        for seed in (19, 41, 73):
-            with self.subTest(seed=seed):
-                self.check_case(128, 8, 8320, seed=seed)
+        for rows in (8, 64):
+            for seed in (19, 41, 73):
+                with self.subTest(rows=rows, seed=seed):
+                    self.check_case(128, rows, 8320, seed=seed)
 
     def test_each_head_can_supply_the_maximum(self):
         q = torch.zeros((1, 128, 512), device="cuda", dtype=torch.bfloat16)
@@ -108,17 +121,31 @@ class SparseHeadMaxTest(unittest.TestCase):
         torch.testing.assert_close(maximum, torch.full_like(maximum, -1), rtol=0, atol=0)
 
     def test_attention_unchanged(self):
-        q, kv, indices, lengths = make_case(128, 128, 512, ragged=True)
-        sink = torch.linspace(-2, 2, 128, device="cuda", dtype=torch.float32)
-        control = [flash_mla_sparse_fwd(q[:, h:h + 64], kv, indices, 512**-0.5,
-                                        attn_sink=sink[h:h + 64], topk_length=lengths)
-                   for h in (0, 64)]
-        ordinary = tuple(torch.cat([control[0][i], control[1][i]], dim=1) for i in range(3))
-        maximum = q.new_empty((128, 512))
-        fused = flash_mla_sparse_fwd(q, kv, indices, 512**-0.5,
-                                    attn_sink=sink, topk_length=lengths, head_max_out=maximum)
-        for expected, actual in zip(ordinary, fused):
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+        for topk in (512, 8320):
+            with self.subTest(topk=topk):
+                q, kv, indices, lengths = make_case(128, 128, topk, ragged=True)
+                sink = torch.linspace(-2, 2, 128, device="cuda", dtype=torch.float32)
+                native = flash_mla_sparse_fwd(q, kv, indices, 512**-0.5,
+                                             attn_sink=sink, topk_length=lengths)
+                halves = [flash_mla_sparse_fwd(q[:, h:h + 64], kv, indices, 512**-0.5,
+                                               attn_sink=sink[h:h + 64], topk_length=lengths)
+                          for h in (0, 64)]
+                tiled = tuple(torch.cat([halves[0][i], halves[1][i]], dim=1) for i in range(3))
+                maximum = q.new_empty((128, topk))
+                actual = flash_mla_sparse_fwd(q, kv, indices, 512**-0.5,
+                                             attn_sink=sink, topk_length=lengths, head_max_out=maximum)
+                def identical(expected):
+                    try:
+                        for a, b in zip(actual, expected):
+                            torch.testing.assert_close(a, b, rtol=0, atol=0, equal_nan=True)
+                        return True
+                    except AssertionError:
+                        return False
+                self.assertTrue(identical(native) or identical(tiled),
+                                "attention changed from both existing arithmetic paths")
+
+    def test_large_batch_head_max(self):
+        self.check_case(128, 256, 512, ragged=True, strided=True, exact=True)
 
     def test_graph_replay(self):
         q, kv, indices, lengths = make_case(128, 3, 8320, ragged=True, exact=True)

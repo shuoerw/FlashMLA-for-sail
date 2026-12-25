@@ -54,6 +54,8 @@ def export_trace(path, label, graph):
 def benchmark(rows, args):
     q, kv, indices, lengths = make_case(128, rows, args.topk,
                                        ragged=args.ragged, seed=1327 + rows)
+    if args.valid_length is not None:
+        lengths = torch.full((rows,), args.valid_length, device=q.device, dtype=torch.int32)
     heads = [q[:, :64], q[:, 64:]]
     halves = [q.new_empty((rows, 64, 512)) for _ in range(2)]
     scores = [q.new_empty((rows, args.topk)) for _ in range(2)]
@@ -115,6 +117,7 @@ def benchmark(rows, args):
             timings[name].append(measure(graphs[name], args.repeats))
     median = {name: statistics.median(samples) for name, samples in timings.items()}
     result = {"rows": rows, "topk": args.topk, "ragged": args.ragged,
+              "valid_length": args.valid_length,
               "median_us": median, "samples_us": timings, "correctness": comparison,
               "speedup": median["two_h64_plus_max"] / median["h128_fused"]}
     print(json.dumps(result), flush=True)
@@ -132,12 +135,15 @@ def main():
     parser.add_argument("--topk", type=int, default=8320)
     parser.add_argument("--ragged", action="store_true")
     parser.add_argument("--label", default="h128_head_max")
+    parser.add_argument("--valid-length", type=int)
     parser.add_argument("--trials", type=int, default=15)
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--trace-dir", type=Path)
     parser.add_argument("--trace-rows", type=int, nargs="+", default=[16, 64, 128])
     args = parser.parse_args()
+    if args.valid_length is not None and not 0 <= args.valid_length <= args.topk:
+        parser.error("--valid-length must be between zero and --topk")
     torch.backends.cuda.matmul.allow_tf32 = False
     report = {"device": torch.cuda.get_device_name(), "torch": torch.__version__,
               "multiprocessors": torch.cuda.get_device_properties(0).multi_processor_count,
