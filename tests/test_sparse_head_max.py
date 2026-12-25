@@ -1,0 +1,151 @@
+"""Correctness coverage for sparse-attention candidate maxima across heads."""
+
+import unittest
+
+import torch
+
+from flash_mla import flash_mla_sparse_fwd
+
+
+def make_case(heads, rows, topk, *, ragged=False, strided=False, seed=17, exact=False):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    kv_rows = max(topk + 17, 1024)
+    q = torch.randn((rows, heads * (2 if strided else 1), 512),
+                    device="cuda", dtype=torch.bfloat16, generator=generator)
+    kv = torch.randn((kv_rows, 2 if strided else 1, 512),
+                     device="cuda", dtype=torch.bfloat16, generator=generator)
+    if strided:
+        q = q[:, ::2]
+        kv = kv[:, :1]
+    if exact:
+        q.copy_(torch.randint(-4, 5, q.shape, device="cuda", generator=generator) * 0.125)
+        kv.copy_(torch.randint(-4, 5, kv.shape, device="cuda", generator=generator) * 0.125)
+    storage = torch.randint(0, kv_rows, (rows, 1, topk + (16 if strided else 0)),
+                            device="cuda", dtype=torch.int32, generator=generator)
+    indices = storage[:, :, :topk]
+    lengths = None
+    if ragged:
+        options = torch.tensor([0, 1, 31, 32, 33, 63, 64, 65, topk - 1, topk],
+                               device="cuda", dtype=torch.int32)
+        lengths = options[torch.arange(rows, device="cuda") % len(options)]
+        indices[:, :, 5::37] = -1
+        indices[:, :, 11::43] = kv_rows
+        indices[:, :, 23::59] = -2147483648
+        if rows > 2:
+            indices[2].fill_(-1)
+    return q, kv, indices, lengths
+
+
+def reference_head_max(q, kv, indices):
+    result = []
+    for token in range(q.shape[0]):
+        positions = indices[token, 0].long()
+        valid = (positions >= 0) & (positions < kv.shape[0])
+        candidates = kv[:, 0].index_select(0, positions.clamp(0, kv.shape[0] - 1)).float()
+        scores = q[token].float() @ candidates.T
+        maximum = scores.amax(0).masked_fill_(~valid, -float("inf"))
+        result.append(maximum.to(torch.bfloat16))
+    return torch.stack(result) if result else q.new_empty((0, indices.shape[-1]))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires a PPU device")
+class SparseHeadMaxTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.backends.cuda.matmul.allow_tf32 = False
+        if torch.cuda.get_device_capability() != (8, 9):
+            raise unittest.SkipTest("head-max requires M890")
+
+    def check_case(self, heads, rows, topk, **options):
+        q, kv, indices, lengths = make_case(heads, rows, topk, **options)
+        maximum = q.new_full((rows, topk), 123)
+        flash_mla_sparse_fwd(q, kv, indices, 512**-0.5,
+                             topk_length=lengths, head_max_out=maximum)
+        expected = reference_head_max(q, kv, indices)
+        prefix = torch.arange(topk, device=q.device)[None, :] < (
+            lengths[:, None] if lengths is not None else topk)
+        prefix = prefix.expand(rows, topk)
+        if options.get("exact", False):
+            torch.testing.assert_close(maximum[prefix], expected[prefix], rtol=0, atol=0)
+        else:
+            torch.testing.assert_close(maximum[prefix], expected[prefix], rtol=0.008, atol=1e-4)
+        torch.cuda.synchronize()
+
+    def test_exact_head_and_candidate_mapping(self):
+        for heads in (64, 128):
+            for topk in (512, 8320):
+                with self.subTest(heads=heads, topk=topk):
+                    self.check_case(heads, 3, topk, exact=True)
+
+    def test_ragged_invalid_and_strided_inputs(self):
+        for heads in (64, 128):
+            with self.subTest(heads=heads):
+                self.check_case(heads, 10, 8320, ragged=True, strided=True, exact=True)
+
+    def test_random_inputs(self):
+        for seed in (19, 41, 73):
+            with self.subTest(seed=seed):
+                self.check_case(128, 8, 8320, seed=seed)
+
+    def test_each_head_can_supply_the_maximum(self):
+        q = torch.zeros((1, 128, 512), device="cuda", dtype=torch.bfloat16)
+        q[0, torch.arange(128), torch.arange(128)] = 1
+        kv = torch.zeros((512, 1, 512), device="cuda", dtype=torch.bfloat16)
+        kv[torch.arange(512), 0, torch.arange(512) % 128] = 2
+        indices = torch.arange(512, device="cuda", dtype=torch.int32)[None, None]
+        maximum = q.new_empty((1, 512))
+        flash_mla_sparse_fwd(q, kv, indices, 0.125, head_max_out=maximum)
+        torch.testing.assert_close(maximum, torch.full_like(maximum, 2), rtol=0, atol=0)
+
+    def test_negative_scores_and_small_cache(self):
+        q = torch.zeros((1, 128, 512), device="cuda", dtype=torch.bfloat16)
+        q[:, :, 0] = -2
+        q[:, 127, 0] = -1
+        kv = torch.ones((257, 1, 512), device="cuda", dtype=torch.bfloat16)
+        indices = (torch.arange(8320, device="cuda", dtype=torch.int32) % 257)[None, None]
+        maximum = q.new_empty((1, 8320))
+        flash_mla_sparse_fwd(q, kv, indices, 512**-0.5, head_max_out=maximum)
+        torch.testing.assert_close(maximum, torch.full_like(maximum, -1), rtol=0, atol=0)
+
+    def test_attention_unchanged(self):
+        q, kv, indices, lengths = make_case(128, 128, 512, ragged=True)
+        sink = torch.linspace(-2, 2, 128, device="cuda", dtype=torch.float32)
+        ordinary = flash_mla_sparse_fwd(q, kv, indices, 512**-0.5,
+                                       attn_sink=sink, topk_length=lengths)
+        maximum = q.new_empty((128, 512))
+        fused = flash_mla_sparse_fwd(q, kv, indices, 512**-0.5,
+                                    attn_sink=sink, topk_length=lengths, head_max_out=maximum)
+        for expected, actual in zip(ordinary, fused):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+    def test_graph_replay(self):
+        q, kv, indices, lengths = make_case(128, 3, 8320, ragged=True, exact=True)
+        maximum = q.new_empty((3, 8320))
+        def run():
+            return flash_mla_sparse_fwd(q, kv, indices, 512**-0.5,
+                                        topk_length=lengths, head_max_out=maximum)
+        run()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        graph.replay()
+        q.mul_(2)
+        graph.replay()
+        expected = reference_head_max(q, kv, indices)
+        prefix = torch.arange(8320, device=q.device)[None] < lengths[:, None]
+        torch.testing.assert_close(maximum[prefix], expected[prefix], rtol=0, atol=0)
+
+    def test_empty_query(self):
+        q = torch.empty((0, 128, 512), device="cuda", dtype=torch.bfloat16)
+        kv = q.new_empty((512, 1, 512))
+        indices = torch.empty((0, 1, 8320), device="cuda", dtype=torch.int32)
+        maximum = q.new_empty((0, 8320))
+        out, logits, lse = flash_mla_sparse_fwd(q, kv, indices, 1, head_max_out=maximum)
+        self.assertEqual(out.shape, (0, 128, 512))
+        self.assertEqual(logits.shape, (0, 128))
+        self.assertEqual(lse.shape, (0, 128))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

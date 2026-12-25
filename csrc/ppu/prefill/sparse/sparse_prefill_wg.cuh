@@ -17,6 +17,7 @@
 #include "kerutils/host/hardware_info.h"
 
 #include "traits.h"
+#include "head_max.cuh"
 #include "acc_vreg_fraga.h"
 
 #include <c10/cuda/CUDAException.h>
@@ -1296,6 +1297,9 @@ __forceinline__ __device__ void dsa_wg0_subroutine(
     }
 #endif
 
+    if constexpr (T::kStoreHeadMax)
+        reduce_head_max<T>(rP0, 0, idx_in_warpgroup);
+
     Tensor rPb = wg0_bunch_0< T, IS_BLK0_LAST || IS_BLK1_LAST, query_all_valid> (rP0, rO0, sScale0, sM, rL,
         params.sm_scale_div_log2, start_token_idx, idx_in_warpgroup,
         smem_valid_indices, (block_idx/2)%2
@@ -1321,6 +1325,8 @@ __forceinline__ __device__ void dsa_wg0_subroutine(
 
     // Wait for warpgroup 1, rescale P0, notify warpgroup 1
     NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sScale1Ready);
+    if constexpr (T::kStoreHeadMax)
+        store_head_max<T>(params, start_token_idx, seqlen_k, 0, idx_in_warpgroup);
 
     if (!IS_BLK0_LAST && !IS_BLK1_LAST && __builtin_expect(block_idx + 3 < end_block_idx, true)) {
 #if DSA_SIM_AIU
@@ -1487,6 +1493,9 @@ __forceinline__ __device__ void dsa_wg1_subroutine(
             gIndices_ptr, nxt_block1, real_end_block_idx, nxt_token_idx1);
     }
 
+    if constexpr (T::kStoreHeadMax && !IS_BLK0_LAST)
+        reduce_head_max<T>(rP1, 1, idx_in_warpgroup);
+
     float r_cur_max[2];
     dsa_wg1_bunch_0_pre<T, IS_BLK0_LAST, IS_BLK1_LAST, query_all_valid>(r_cur_max, rP1,
         params.sm_scale_div_log2, start_token_idx+T::kBlockN, idx_in_warpgroup,
@@ -1495,6 +1504,8 @@ __forceinline__ __device__ void dsa_wg1_subroutine(
 
     // Wait for rP1 and warpgroup 0, run bunch 1, notify warpgroup 0
     NamedBarrier::arrive_and_wait(T::NUM_THREADS, NamedBarriers::sScale0Ready);
+    if constexpr (T::kStoreHeadMax && !IS_BLK0_LAST)
+        store_head_max<T>(params, start_token_idx + T::kBlockN, seqlen_k, 1, idx_in_warpgroup);
 
     Tensor rP1b = wg1_bunch_0<T, IS_BLK0_LAST, IS_BLK1_LAST>(sScale1, rO1, sM, rL,
         sScale0, rP1, params.sm_scale_div_log2, start_token_idx+T::kBlockN, idx_in_warpgroup,
@@ -2019,9 +2030,10 @@ flash_sparse_prefill_fwd_wg_kernel(__grid_constant__ const KernelParams params) 
 
 using flashmla::sparse_prefill::flash_sparse_prefill_fwd_wg_kernel;
 
-template<typename InputT, int Arch, int HEAD_DIM>
+template<typename InputT, int Arch, int HEAD_DIM, bool StoreHeadMax = false>
 void run_flash_sparse_prefill_fwd_wg(SparsePrefillParams &params) {
-    using T = DSA_Traits<cutlass::bfloat16_t, HEAD_DIM, Arch>;
+    using Base = DSA_Traits<cutlass::bfloat16_t, HEAD_DIM, Arch>;
+    using T = std::conditional_t<StoreHeadMax, HeadMaxDSATraits<Base>, Base>;
 
     auto mla_kernel = &flash_sparse_prefill_fwd_wg_kernel<T, true, true>;
     // Short D512 rows benefit from compiling only the masked body.

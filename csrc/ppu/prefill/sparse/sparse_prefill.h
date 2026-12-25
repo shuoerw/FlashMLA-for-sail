@@ -48,6 +48,13 @@ void run_sparse_prefill_fwd_dispatch(SparsePrefillParams& params) {
     FLASH_ASSERT(params.topk > 0);
     // FLASH_ASSERT(params.h_q % B_H == 0);
 
+    if constexpr (std::is_same_v<T, cutlass::bfloat16_t>) {
+        if (params.head_max != nullptr && params.h_q == 128) {
+            run_flash_sparse_prefill_fwd_wg<T, 89, 512, true>(params);
+            return;
+        }
+    }
+
     // The double-warpgroup pipeline amortizes its setup on long topk;
     // retain the standard prefill kernel for short sparse rows.
     const bool use_hs64 = params.h_q % 128 == 64 && params.h_kv == 1 &&

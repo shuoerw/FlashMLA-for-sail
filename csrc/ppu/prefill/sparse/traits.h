@@ -32,6 +32,7 @@ using namespace cute;
 template<typename InputT_, int HEAD_DIM, int Arch>
 struct DSA_Traits {
     static constexpr int Arch_value = Arch;
+    static constexpr bool kStoreHeadMax = false;
     using InputT = InputT_;
     using Element = InputT_;
     using ElementAccum = float;
@@ -278,4 +279,18 @@ using SmemLayoutAtomQ = Layout<Shape<_8, Int<kBlockKSmem>>, Stride<Int<kBlockKSm
         make_tiled_copy(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<32>, ElementAccum>{},
                         GmemLayoutAtomOaccum{},
                         Layout<Shape < _1, _1>>{}));  // Val layout, 4 vals per store
+};
+
+// Adds candidate-wise head reduction without moving the attention buffers.
+template<typename Base>
+struct HeadMaxDSATraits : Base {
+    static_assert(Base::Arch_value == 89 && Base::kBlockM == 128 &&
+                  Base::kHeadDim == 512 && Base::kBlockN == 32);
+    static constexpr bool kStoreHeadMax = true;
+    static constexpr int kHeadWarps = Base::kBlockM / 16;
+    struct SharedMemoryPlan : Base::SharedMemoryPlan {
+        cute::array_aligned<float, 2 * kHeadWarps * Base::kBlockN> head_max_partials;
+    };
+    static_assert(sizeof(SharedMemoryPlan) <= Base::kSmemBudgetBytes,
+                  "Head-max scratch exceeds the PPU shared-memory budget");
 };

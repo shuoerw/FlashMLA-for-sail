@@ -96,9 +96,9 @@ sparse_attn_prefill_impl(
         at::cuda::getCurrentCUDAStream().stream()
     };
     if (head_max.has_value()) {
-        TORCH_CHECK(cc_minor >= 9 && h_q == 64 && h_kv == 1 &&
+        TORCH_CHECK(cc_minor >= 9 && (h_q == 64 || h_q == 128) && h_kv == 1 &&
                     d_qk == 512 && d_v == 512 && topk >= 512,
-                    "head_max requires M890, H64/D512 shared KV and topk >= 512");
+                    "head_max requires M890, H64 or H128/D512 shared KV and topk >= 512");
         TORCH_CHECK(head_max->device() == q.device(), "head_max must be on the query device");
         KU_CHECK_DTYPE(head_max, torch::kBFloat16);
         KU_CHECK_SHAPE(head_max, s_q, topk);
