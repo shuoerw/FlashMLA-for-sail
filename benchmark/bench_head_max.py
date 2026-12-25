@@ -131,6 +131,7 @@ def main():
     parser.add_argument("--rows", type=int, nargs="+", default=[1, 8, 16, 32, 64, 128, 256])
     parser.add_argument("--topk", type=int, default=8320)
     parser.add_argument("--ragged", action="store_true")
+    parser.add_argument("--label", default="h128_head_max")
     parser.add_argument("--trials", type=int, default=15)
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--output", type=Path, required=True)
@@ -139,6 +140,8 @@ def main():
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     report = {"device": torch.cuda.get_device_name(), "torch": torch.__version__,
+              "multiprocessors": torch.cuda.get_device_properties(0).multi_processor_count,
+              "implementation": args.label,
               "visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
               "baseline_includes_output_concatenation": False, "results": []}
     for rows in args.rows:

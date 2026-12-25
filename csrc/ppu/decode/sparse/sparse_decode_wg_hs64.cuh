@@ -7111,8 +7111,8 @@ flash_sparse_decode_wg_kernel_hs64(__grid_constant__ const Flash_fwd_mla_params 
 }
 
 template<typename T>
-__global__ void __launch_bounds__(T::NUM_THREADS, 1, 1)
-flash_sparse_prefill_fwd_hs64(__grid_constant__ const SparsePrefillParams params) {
+__device__ __forceinline__ void sparse_prefill_hs64_body(
+    const SparsePrefillParams& params, cutlass::bfloat16_t* head_max) {
 #if ACOMPUTE_VERSION == 10000
     if constexpr (T::kArch == 80) {
 #else
@@ -7148,9 +7148,58 @@ flash_sparse_prefill_fwd_hs64(__grid_constant__ const SparsePrefillParams params
     p.o_batch_stride = p.seqlen_q * T::kHeadDimV;
     p.o_row_stride = T::kHeadDimV;
     p.indices_batch_stride = params.stride_indices_s_q;
-    hs64_attention<T, false>(p, static_cast<float *>(params.max_logits),
-                             static_cast<cutlass::bfloat16_t *>(params.head_max));
+    hs64_attention<T, false>(p, static_cast<float *>(params.max_logits), head_max);
     }
+}
+
+template<typename T>
+__global__ void __launch_bounds__(T::NUM_THREADS, 1, 1)
+flash_sparse_prefill_fwd_hs64(__grid_constant__ const SparsePrefillParams params) {
+    sparse_prefill_hs64_body<T>(params, static_cast<cutlass::bfloat16_t*>(params.head_max));
+}
+
+template<typename T>
+__global__ void __launch_bounds__(T::NUM_THREADS, 1, 1)
+flash_sparse_prefill_head_tiles(
+    __grid_constant__ const SparsePrefillParams params, cutlass::bfloat16_t* second_head_max) {
+    static_assert(T::kMultiPrefillHeadTiles && kHs64StoreHeadMax<T>);
+    auto* maximum = blockIdx.y == 0
+        ? static_cast<cutlass::bfloat16_t*>(params.head_max) : second_head_max;
+    sparse_prefill_hs64_body<T>(params, maximum);
+}
+
+template<int Threads>
+__global__ void merge_sparse_head_max(
+    cutlass::bfloat16_t* first, const cutlass::bfloat16_t* second,
+    const int* lengths, int64_t rows, int topk) {
+    const int64_t position = int64_t(blockIdx.x) * Threads + threadIdx.x;
+    if (position < rows * topk) {
+        const int64_t query = position / topk;
+        const int candidate = position % topk;
+        if (lengths == nullptr || candidate < lengths[query])
+            first[position] = cutlass::bfloat16_t(fmaxf(float(first[position]), float(second[position])));
+    }
+}
+
+static void launch_sparse_prefill_head_tiles(SparsePrefillParams& params, void* second_head_max) {
+    using Base = Hs64HeadMaxPrefillTraits<Hs64PrefillTraits<512, 89, false, true>>;
+    const bool narrow = sparse_decode_hs64_cache_range_supported(
+        params.s_kv, 1, 512, params.stride_kv_s_kv);
+    auto kernel = narrow
+        ? &flash_sparse_prefill_head_tiles<Hs64KvOffsetTraits<Base, uint32_t>>
+        : &flash_sparse_prefill_head_tiles<Hs64KvOffsetTraits<Base, typename Base::index_t>>;
+    constexpr size_t shared_bytes = std::max(
+        sizeof(typename Base::SharedMemoryPlan), sizeof(typename Base::SharedMemoryOutPut));
+    hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared_bytes);
+    kernel<<<dim3(params.s_q, 2), Base::NUM_THREADS, shared_bytes, params.stream>>>(
+        params, static_cast<cutlass::bfloat16_t*>(second_head_max));
+    CHECK_CUDA_KERNEL_LAUNCH();
+    const int64_t values = int64_t(params.s_q) * params.topk;
+    merge_sparse_head_max<256><<<cute::ceil_div(values, int64_t{256}), 256, 0, params.stream>>>(
+        static_cast<cutlass::bfloat16_t*>(params.head_max),
+        static_cast<const cutlass::bfloat16_t*>(second_head_max),
+        params.topk_length, params.s_q, params.topk);
+    CHECK_CUDA_KERNEL_LAUNCH();
 }
 
 template<typename T, bool AllowExtra>

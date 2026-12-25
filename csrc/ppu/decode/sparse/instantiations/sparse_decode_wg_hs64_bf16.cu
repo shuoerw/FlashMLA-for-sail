@@ -115,3 +115,7 @@ void run_v41_packed_page_decode(Flash_fwd_params &params, hggcStream_t stream, b
 }
 
 } // namespace flashmla::dsa::hs64
+
+void run_sparse_prefill_h128_head_tiles(SparsePrefillParams& params, void* second_head_max) {
+    flashmla::dsa::hs64::launch_sparse_prefill_head_tiles(params, second_head_max);
+}

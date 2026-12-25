@@ -110,8 +110,10 @@ class SparseHeadMaxTest(unittest.TestCase):
     def test_attention_unchanged(self):
         q, kv, indices, lengths = make_case(128, 128, 512, ragged=True)
         sink = torch.linspace(-2, 2, 128, device="cuda", dtype=torch.float32)
-        ordinary = flash_mla_sparse_fwd(q, kv, indices, 512**-0.5,
-                                       attn_sink=sink, topk_length=lengths)
+        control = [flash_mla_sparse_fwd(q[:, h:h + 64], kv, indices, 512**-0.5,
+                                        attn_sink=sink[h:h + 64], topk_length=lengths)
+                   for h in (0, 64)]
+        ordinary = tuple(torch.cat([control[0][i], control[1][i]], dim=1) for i in range(3))
         maximum = q.new_empty((128, 512))
         fused = flash_mla_sparse_fwd(q, kv, indices, 512**-0.5,
                                     attn_sink=sink, topk_length=lengths, head_max_out=maximum)

@@ -10,6 +10,8 @@
 template<typename T>
 void run_sparse_prefill_fwd_dispatch(SparsePrefillParams &params);
 
+void run_sparse_prefill_h128_head_tiles(SparsePrefillParams &params, void* second_head_max);
+
 // New interface aligned with FlashMLA reference
 static std::vector<at::Tensor>
 sparse_attn_prefill_impl(
@@ -68,7 +70,7 @@ sparse_attn_prefill_impl(
         out = torch::empty({s_q, h_q, d_v}, opts);
     }
 
-    at::Tensor buf_attn_score, max_logits, lse, p_sum;
+    at::Tensor buf_attn_score, max_logits, lse, p_sum, second_head_max;
     max_logits = torch::empty({s_q, h_q}, opts.dtype(torch::kFloat));
     lse = torch::empty({s_q, h_q}, opts.dtype(torch::kFloat));
     CHECK_CONTIGUOUS(max_logits);
@@ -105,6 +107,8 @@ sparse_attn_prefill_impl(
         KU_CHECK_CONTIGUOUS(head_max);
         params.head_max = head_max->data_ptr();
         if (s_q == 0) return {out, max_logits, lse};
+        if (h_q == 128)
+            second_head_max = torch::empty({s_q, topk}, opts);
     }
     ppu::fmha::FmhaProfParam fmha_prof_params;
     if (ppu::fmha::ProfilingInterface::Instance().get_op_info()){
@@ -133,7 +137,10 @@ sparse_attn_prefill_impl(
         );
     }
     ppu::fmha::ProfilingInterface::Instance().instrument(true, fmha_prof_params);
-    run_sparse_prefill_fwd_dispatch<cutlass::bfloat16_t>(params);
+    if (second_head_max.defined())
+        run_sparse_prefill_h128_head_tiles(params, second_head_max.data_ptr());
+    else
+        run_sparse_prefill_fwd_dispatch<cutlass::bfloat16_t>(params);
     ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
 
     return {out, max_logits, lse};
