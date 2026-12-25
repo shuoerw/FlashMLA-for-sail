@@ -7,9 +7,10 @@ import torch
 from flash_mla import flash_mla_sparse_fwd
 
 
-def make_case(heads, rows, topk, *, ragged=False, strided=False, seed=17, exact=False):
+def make_case(heads, rows, topk, *, ragged=False, strided=False, seed=17, exact=False,
+              kv_rows=None, unique=False):
     generator = torch.Generator(device="cuda").manual_seed(seed)
-    kv_rows = max(topk + 17, 1024)
+    kv_rows = max(topk + 17, 1024) if kv_rows is None else kv_rows
     q = torch.randn((rows, heads * (2 if strided else 1), 512),
                     device="cuda", dtype=torch.bfloat16, generator=generator)
     kv = torch.randn((kv_rows, 2 if strided else 1, 512),
@@ -23,6 +24,11 @@ def make_case(heads, rows, topk, *, ragged=False, strided=False, seed=17, exact=
     storage = torch.randint(0, kv_rows, (rows, 1, topk + (16 if strided else 0)),
                             device="cuda", dtype=torch.int32, generator=generator)
     indices = storage[:, :, :topk]
+    if unique:
+        if kv_rows < topk:
+            raise ValueError("unique candidates require kv_rows >= topk")
+        order = torch.rand((rows, kv_rows), device="cuda", dtype=torch.float32, generator=generator)
+        indices[:, 0].copy_(order.topk(topk, dim=1).indices.to(torch.int32))
     lengths = None
     if ragged:
         options = torch.tensor([0, 1, 31, 32, 33, 63, 64, 65, topk - 1, topk],

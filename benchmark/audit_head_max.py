@@ -13,8 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from test_sparse_head_max import bf16_ulp_distance, make_case
 
 
-def audit(rows):
-    q, kv, indices, lengths = make_case(128, rows, 8320, seed=1327 + rows)
+def audit(rows, kv_rows=None, unique=False):
+    q, kv, indices, lengths = make_case(128, rows, 8320, seed=1327 + rows,
+                                       kv_rows=kv_rows, unique=unique)
     first, second, actual = [q.new_empty((rows, 8320)) for _ in range(3)]
     flash_mla_sparse_fwd(q[:, :64], kv, indices, 512**-0.5, head_max_out=first)
     flash_mla_sparse_fwd(q[:, 64:], kv, indices, 512**-0.5, head_max_out=second)
@@ -23,6 +24,7 @@ def audit(rows):
     mismatch = (actual != control).nonzero().cpu().tolist()
     distance = bf16_ulp_distance(actual, control).max().item()
     result = {"rows": rows, "values": actual.numel(), "mismatches": len(mismatch),
+              "kv_rows": kv.shape[0], "unique_candidates": unique,
               "max_bf16_ulp": distance, "control_matches_fp64": 0,
               "actual_matches_fp64": 0, "examples": []}
     queries = {}
@@ -50,9 +52,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rows", type=int, nargs="+", default=[16, 32, 64, 128, 256])
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--kv-rows", type=int)
+    parser.add_argument("--unique-candidates", action="store_true")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
-    results = [audit(rows) for rows in args.rows]
+    results = [audit(rows, args.kv_rows, args.unique_candidates) for rows in args.rows]
     args.output.write_text(json.dumps(results, indent=2) + "\n")
 
 

@@ -35,6 +35,10 @@ PYTHONPATH=. python benchmark/bench_head_max.py --label auto-prefix5500 \
   --valid-length 5500 --rows 16 64 128 --output head-max-prefix5500.json
 ```
 
+Use `--kv-rows 131072 --unique-candidates` to measure a 128 MiB KV pool
+with distinct candidates per query. The default pool is approximately 8 MiB
+for K=8320 and fits in the tested M890P L2.
+
 The benchmark captures each complete path in a graph and alternates their
 measurement order. The control includes two H64 attention calls and a
 maximum of their BF16 head-max outputs. It excludes concatenating the two
