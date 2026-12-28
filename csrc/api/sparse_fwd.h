@@ -10,6 +10,9 @@
 template<typename T>
 void run_sparse_prefill_fwd_dispatch(SparsePrefillParams &params);
 
+bool use_sparse_prefill_h128_head_tiles(const SparsePrefillParams &params);
+void run_sparse_prefill_h128_head_tiles(SparsePrefillParams &params, void* head_max_work);
+
 // New interface aligned with FlashMLA reference
 static std::vector<at::Tensor>
 sparse_attn_prefill_impl(
@@ -68,7 +71,7 @@ sparse_attn_prefill_impl(
         out = torch::empty({s_q, h_q, d_v}, opts);
     }
 
-    at::Tensor buf_attn_score, max_logits, lse, p_sum;
+    at::Tensor buf_attn_score, max_logits, lse, p_sum, head_max_work;
     max_logits = torch::empty({s_q, h_q}, opts.dtype(torch::kFloat));
     lse = torch::empty({s_q, h_q}, opts.dtype(torch::kFloat));
     CHECK_CONTIGUOUS(max_logits);
@@ -96,15 +99,17 @@ sparse_attn_prefill_impl(
         reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream())
     };
     if (head_max.has_value()) {
-        TORCH_CHECK(cc_minor >= 9 && h_q == 64 && h_kv == 1 &&
+        TORCH_CHECK(cc_minor >= 9 && (h_q == 64 || h_q == 128) && h_kv == 1 &&
                     d_qk == 512 && d_v == 512 && topk >= 512,
-                    "head_max requires M890, H64/D512 shared KV and topk >= 512");
+                    "head_max requires M890, H64 or H128/D512 shared KV and topk >= 512");
         TORCH_CHECK(head_max->device() == q.device(), "head_max must be on the query device");
         KU_CHECK_DTYPE(head_max, torch::kBFloat16);
         KU_CHECK_SHAPE(head_max, s_q, topk);
         KU_CHECK_CONTIGUOUS(head_max);
         params.head_max = head_max->data_ptr();
         if (s_q == 0) return {out, max_logits, lse};
+        if (use_sparse_prefill_h128_head_tiles(params))
+            head_max_work = torch::empty({2 * int64_t(s_q), topk}, opts);
     }
     ppu::fmha::FmhaProfParam fmha_prof_params;
     if (ppu::fmha::ProfilingInterface::Instance().get_op_info()){
@@ -133,7 +138,10 @@ sparse_attn_prefill_impl(
         );
     }
     ppu::fmha::ProfilingInterface::Instance().instrument(true, fmha_prof_params);
-    run_sparse_prefill_fwd_dispatch<cutlass::bfloat16_t>(params);
+    if (head_max_work.defined())
+        run_sparse_prefill_h128_head_tiles(params, head_max_work.data_ptr());
+    else
+        run_sparse_prefill_fwd_dispatch<cutlass::bfloat16_t>(params);
     ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
 
     return {out, max_logits, lse};

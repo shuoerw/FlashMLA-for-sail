@@ -301,8 +301,10 @@ def flash_mla_sparse_fwd(
         out: optional pre-allocated output tensor with shape [s_q, h_q, d_v], bfloat16, contiguous on the last dim. If provided, the result will be written into this buffer to avoid allocation.
 
         head_max_out: optional contiguous BF16 [s_q, topk] buffer for raw
-            QK maxima over query heads, before scale and softmax. Supported on
-            M890 with H64/D512 shared KV. Invalid candidate indices in the
+            QK maxima over query heads: head_max_out[t, j] =
+            max_h dot(q[t, h], kv[indices[t, 0, j], 0]), before scale and
+            softmax. QK accumulation and head reduction use FP32. Supported on
+            M890 with H64 or H128/D512 shared KV. Invalid candidate indices in the
             valid prefix receive -inf; positions beyond topk_length are unspecified.
 
     Returns:

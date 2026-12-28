@@ -234,6 +234,31 @@ template<int HeadDim, int Arch>
 inline constexpr bool kHs64PrefillFourQueryGroups<
     Hs64PrefillFourQueryTraits<HeadDim, Arch>> = true;
 
+// An H128 query contributes two independent H64 tasks. Q/O are affine
+// views; candidate indices and lengths remain shared by the original query.
+template<typename T>
+struct Hs64HeadPairTraits : T {
+    static constexpr bool kHeadPairQueries = true;
+};
+
+template<typename T, typename = void>
+inline constexpr bool kHs64HeadPairQueries = false;
+template<typename T>
+inline constexpr bool kHs64HeadPairQueries<T, std::void_t<decltype(T::kHeadPairQueries)>> =
+    T::kHeadPairQueries;
+
+template<typename T>
+__forceinline__ __device__ int hs64_source_query(int task) {
+    if constexpr (kHs64HeadPairQueries<T>) return task >> 1;
+    return task;
+}
+
+template<typename T>
+__forceinline__ __device__ int hs64_source_head(int task) {
+    if constexpr (kHs64HeadPairQueries<T>) return (task & 1) * 64;
+    return 0;
+}
+
 template<typename T>
 struct Hs64HeadMaxPrefillTraits : T {
     static constexpr bool kStoreHeadMax = true;
@@ -2274,7 +2299,7 @@ __forceinline__ __device__ void hs64_reduce_head_max(
         const int col = (group / 2) * 32 + warp_n * 16 + (group % 2) * 8 + (lane % 4) * 2;
         float first = fmaxf(scores(i), scores(i + 2));
         float second = fmaxf(scores(i + 1), scores(i + 3));
-        if constexpr (kHs64PrefillGroupedQueries<T>) {
+        if constexpr (kHs64PrefillGroupedQueries<T> || kHs64HeadPairQueries<T>) {
             // Partners differing in lane bit 2 own adjacent columns. Exchange
             // one operand, keeping the same fmax order as the two-column tree.
             const bool odd = (lane & 4) != 0;
@@ -2312,7 +2337,7 @@ __forceinline__ __device__ void hs64_store_head_max(
     const float *wg_partials = partials + wg * T::kAtomLayoutM * cols;
     const int token = start_token + thread;
     if (thread < cols && token < seqlen_k) {
-        const int index = params.indices_ptr[int64_t(batch_idx) * params.indices_batch_stride + token];
+        const int index = params.indices_ptr[int64_t(hs64_source_query<T>(batch_idx)) * params.indices_batch_stride + token];
         float maximum = -INFINITY;
         if (index >= 0 && index < params.num_blocks) {
             #pragma unroll
@@ -4378,10 +4403,10 @@ __forceinline__ __device__ void issue_K_load_bf16(
             const int *next_idx_base;
             if constexpr (PREFETCH_USE_EXTRA) {
                 next_eff_block = next_block_idx - ori_block_max;
-                next_idx_base = hs64_query_indices<true>(params) + static_cast<int64_t>(batch_idx) * params.extra_indices_batch_stride + next_eff_block * kBlockN;
+                next_idx_base = hs64_query_indices<true>(params) + static_cast<int64_t>(hs64_source_query<T>(batch_idx)) * params.extra_indices_batch_stride + next_eff_block * kBlockN;
             } else {
                 next_eff_block = next_block_idx;
-                next_idx_base = hs64_query_indices<false>(params) + static_cast<int64_t>(batch_idx) * params.indices_batch_stride + next_eff_block * kBlockN;
+                next_idx_base = hs64_query_indices<false>(params) + static_cast<int64_t>(hs64_source_query<T>(batch_idx)) * params.indices_batch_stride + next_eff_block * kBlockN;
             }
             // Interleave copy-wave 0/1 token owners within each 8-lane pair.
             const int lane = tidx & 31;
@@ -4420,13 +4445,13 @@ __forceinline__ __device__ void hs64_prefetch_next_indices(
         if constexpr (PREFETCH_USE_EXTRA) {
             next_eff_block = next_block_idx - ori_block_max;
             next_idx_base = hs64_query_indices<true>(params) +
-                static_cast<int64_t>(batch_idx) *
+                static_cast<int64_t>(hs64_source_query<T>(batch_idx)) *
                     params.extra_indices_batch_stride +
                 next_eff_block * kBlockN;
         } else {
             next_eff_block = next_block_idx;
             next_idx_base = hs64_query_indices<false>(params) +
-                static_cast<int64_t>(batch_idx) *
+                static_cast<int64_t>(hs64_source_query<T>(batch_idx)) *
                     params.indices_batch_stride +
                 next_eff_block * kBlockN;
         }
@@ -5709,6 +5734,18 @@ struct Hs64PrefixPlan {
 constexpr int kHs64StateFloats = 512 * (64 + 2) + 64;
 enum class Hs64Phase { Full, Prefix, Resume };
 
+inline Hs64PrefixPlan hs64_prefix_plan(int rows, int num_cus, int topk) {
+    if (num_cus != 39 || rows < 128 || rows > 256 || rows % 4 != 0)
+        return {};
+    const int tail = rows % num_cus;
+    const int heavy_rows = rows / num_cus + 1;
+    const int split = tail ? std::min(heavy_rows, num_cus / tail) : 0;
+    if (split < 2) return {};
+    const int pairs = topk / 128;
+    const int cut_pairs = (pairs + (split + 1) / 2) / split + 1;
+    return {heavy_rows, split, tail, cut_pairs};
+}
+
 template<typename T, bool ALLOW_EXTRA, Hs64Phase Phase = Hs64Phase::Full>
 __forceinline__ __device__ void hs64_attention(
     const Flash_fwd_mla_params &params, float *max_logits_ptr = nullptr,
@@ -5932,7 +5969,8 @@ __forceinline__ __device__ void hs64_attention(
 #pragma clang loop licm(disable)
     for (int batch_idx = begin_idx; batch_idx <= end_idx; batch_idx += batch_step) {
         const int next_batch_idx = batch_idx + batch_step;
-        const int length_row = kWorklist<T> == Hs64Worklist::Flat ? batch_idx / params.q_orig : batch_idx;
+        const int length_row = kWorklist<T> == Hs64Worklist::Flat
+            ? batch_idx / params.q_orig : hs64_source_query<T>(batch_idx);
         constexpr int kBlockN = T::kBlockN;
         const int n_split_idx = batch_idx == begin_idx ? begin_n_split_idx : 0;
         int seqlen_k;
@@ -5956,7 +5994,7 @@ __forceinline__ __device__ void hs64_attention(
             constexpr int kMinTrimTopk = 16 * 2 * T::kBlockN;
             if (seqlen_k >= kMinTrimTopk) {
                 const int* row_indices = params.indices_ptr
-                    + static_cast<int64_t>(batch_idx) * params.indices_batch_stride;
+                    + static_cast<int64_t>(hs64_source_query<T>(batch_idx)) * params.indices_batch_stride;
                 // This scratch is retired between queries and is not reused
                 // until softmax. Interior invalid indices remain masked.
                 int* trim_scratch = reinterpret_cast<int*>(smem_cross_n_reduction);
@@ -6068,7 +6106,7 @@ __forceinline__ __device__ void hs64_attention(
                 _eff = _blk;
                 _index_count = params.topk;
                 _base = hs64_query_indices<false>(params)
-                    + static_cast<int64_t>(prefetch_batch_idx) *
+                    + static_cast<int64_t>(hs64_source_query<T>(prefetch_batch_idx)) *
                         params.indices_batch_stride
                     + _eff * T::kBlockN;
             } else {
@@ -6078,11 +6116,11 @@ __forceinline__ __device__ void hs64_attention(
                 _index_count = _use_extra ? params.extra_topk : params.topk;
                 _base = _use_extra
                     ? (hs64_query_indices<true>(params)
-                       + static_cast<int64_t>(prefetch_batch_idx) *
+                       + static_cast<int64_t>(hs64_source_query<T>(prefetch_batch_idx)) *
                            params.extra_indices_batch_stride
                        + _eff * T::kBlockN)
                     : (hs64_query_indices<false>(params)
-                       + static_cast<int64_t>(prefetch_batch_idx) *
+                       + static_cast<int64_t>(hs64_source_query<T>(prefetch_batch_idx)) *
                            params.indices_batch_stride
                        + _eff * T::kBlockN);
             }
@@ -6851,15 +6889,15 @@ __forceinline__ __device__ void hs64_attention(
                     int row = get_PV_row_idx<T>(mi, idx_in_warpgroup);
                     int q_head_idx =
                         (m_block_idx * T::BLOCK_SIZE_M + row) % params.ngroups;
-                    pre_sink_pv[mi] = __ldg(params.attn_sink_ptr + q_head_idx);
+                    pre_sink_pv[mi] = __ldg(params.attn_sink_ptr + q_head_idx + hs64_source_head<T>(batch_idx));
                 }
             } else {
                 const int row0 = my_row;
                 const int row1 = my_row + 8;
                 const int q_head_idx_0 = (m_block_idx * T::BLOCK_SIZE_M + row0) % params.ngroups;
                 const int q_head_idx_1 = (m_block_idx * T::BLOCK_SIZE_M + row1) % params.ngroups;
-                pre_sink0 = __ldg(params.attn_sink_ptr + q_head_idx_0);
-                pre_sink1 = __ldg(params.attn_sink_ptr + q_head_idx_1);
+                pre_sink0 = __ldg(params.attn_sink_ptr + q_head_idx_0 + hs64_source_head<T>(batch_idx));
+                pre_sink1 = __ldg(params.attn_sink_ptr + q_head_idx_1 + hs64_source_head<T>(batch_idx));
             }
         }
         if constexpr (!kSharedPairMax) {
@@ -7384,10 +7422,12 @@ static void run_flash_sparse_decode_wg_kernel_hs64_arch(
     }
 }
 
-template<int HeadDim, int Arch, bool GroupQueries, bool MultiHeadTiles, bool StoreHeadMax = false>
+template<int HeadDim, int Arch, bool GroupQueries, bool MultiHeadTiles,
+         bool StoreHeadMax = false, bool HeadPairs = false>
 static void launch_sparse_prefill_hs64(SparsePrefillParams &params, int query_grid = 0) {
     using Base = Hs64PrefillTraits<HeadDim, Arch, GroupQueries, MultiHeadTiles>;
-    using T = std::conditional_t<StoreHeadMax, Hs64HeadMaxPrefillTraits<Base>, Base>;
+    using Raw = std::conditional_t<StoreHeadMax, Hs64HeadMaxPrefillTraits<Base>, Base>;
+    using T = std::conditional_t<HeadPairs, Hs64HeadPairTraits<Raw>, Raw>;
 
     const bool narrow = sparse_decode_hs64_cache_range_supported(
         params.s_kv, 1, HeadDim, params.stride_kv_s_kv);
@@ -7436,11 +7476,12 @@ static void launch_sparse_prefill_hs64_four_queries(SparsePrefillParams &params)
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
-template<bool StoreHeadMax>
+template<bool StoreHeadMax, bool HeadPairs = false>
 static void launch_balanced_prefill_hs64(SparsePrefillParams &params, int num_cus, Hs64PrefixPlan balance) {
     using Base = Hs64PrefillTraits<512, 89, true, false>;
     using Raw = std::conditional_t<StoreHeadMax, Hs64HeadMaxPrefillTraits<Base>, Base>;
-    using T = Hs64KvOffsetTraits<Raw, uint32_t>;
+    using Tagged = std::conditional_t<HeadPairs, Hs64HeadPairTraits<Raw>, Raw>;
+    using T = Hs64KvOffsetTraits<Tagged, uint32_t>;
     static_assert(T::NUM_THREADS == 512 && T::kBlockM == 64 && T::kBlockN == 64);
     constexpr size_t bytes = std::max(sizeof(typename T::SharedMemoryPlan),
                                       sizeof(typename T::SharedMemoryOutPut));
@@ -7481,22 +7522,13 @@ void run_flash_sparse_prefill_fwd_hs64(SparsePrefillParams &params) {
             sparse_decode_hs64_cache_range_supported(params.s_kv, 1, HeadDim, params.stride_kv_s_kv);
         const int rows = params.s_q;
         const int num_cus = eligible ? get_num_sm(get_current_device()) : 0;
-        if (num_cus == kM890CUs && rows >= kVerifyRows && rows <= 256 && rows % 4 == 0) {
-            const int tail = rows % num_cus;
-            const int heavy_rows = rows / num_cus + 1;
-            const int split = tail ? std::min(heavy_rows, num_cus / tail) : 0;
-            if (split >= 2) {
-                // Share one extra query over 'split' prefixes. Round to a
-                // tile pair with a small upward bias and allow one pair for the restart.
-                const int pairs = params.topk / 128;
-                const int cut_pairs = (pairs + (split + 1) / 2) / split + 1;
-                const Hs64PrefixPlan balance{heavy_rows, split, tail, cut_pairs};
-                if (params.head_max)
-                    launch_balanced_prefill_hs64<true>(params, num_cus, balance);
-                else
-                    launch_balanced_prefill_hs64<false>(params, num_cus, balance);
-                return;
-            }
+        const auto balance = hs64_prefix_plan(rows, num_cus, params.topk);
+        if (balance.split >= 2) {
+            if (params.head_max)
+                launch_balanced_prefill_hs64<true>(params, num_cus, balance);
+            else
+                launch_balanced_prefill_hs64<false>(params, num_cus, balance);
+            return;
         }
         const bool grouped_rows = rows == kVerifyRows ||
             (rows > kVerifyRows && rows <= grouped_limit && num_cus == kM890CUs &&
@@ -7543,5 +7575,22 @@ void run_flash_sparse_prefill_fwd_hs64(SparsePrefillParams &params) {
             launch_sparse_prefill_hs64<HeadDim, Arch, false, true>(params);
     }
 }
+
+template<int Threads>
+__global__ void merge_h128_head_tasks(
+    cutlass::bfloat16_t* output, const cutlass::bfloat16_t* tasks,
+    const int* lengths, int64_t queries, int topk) {
+    const int64_t position = int64_t(blockIdx.x) * Threads + threadIdx.x;
+    if (position >= queries * topk) return;
+    const int64_t query = position / topk;
+    const int candidate = position % topk;
+    if (lengths != nullptr && candidate >= lengths[query]) return;
+    const auto first = tasks[(2 * query) * topk + candidate];
+    const auto second = tasks[(2 * query + 1) * topk + candidate];
+    const float a = float(first), b = float(second);
+    output[position] = a != a ? first : b != b ? second
+        : cutlass::bfloat16_t(fmaxf(a, b));
+}
+
 
 }  // namespace flashmla::dsa::hs64

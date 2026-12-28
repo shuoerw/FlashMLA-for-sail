@@ -115,3 +115,71 @@ void run_v41_packed_page_decode(Flash_fwd_params &params, hggcStream_t stream, b
 }
 
 } // namespace flashmla::dsa::hs64
+
+namespace {
+struct H128HeadPairSchedule {
+    int grid = 0;
+    flashmla::dsa::hs64::Hs64PrefixPlan balance{};
+    double waves = 0;
+};
+
+H128HeadPairSchedule h128_head_pair_schedule(const SparsePrefillParams& params, int cus) {
+    using namespace flashmla::dsa::hs64;
+    const int tasks = 2 * params.s_q;
+    H128HeadPairSchedule best{0, {}, double(cute::ceil_div(tasks, cus))};
+    const bool narrow = flashmla::dsa::sparse_decode_hs64_cache_range_supported(
+        params.s_kv, 1, 512, params.stride_kv_s_kv);
+    if (!narrow) return best;
+    for (int factor : {1, 2}) {
+        if (tasks % factor != 0) continue;
+        auto balance = hs64_prefix_plan(tasks / factor, cus, params.topk);
+        if (balance.split < 2) continue;
+        balance.tail *= factor;
+        const int grid = factor * cus;
+        const int slots = balance.tail * balance.split;
+        const double prefix = double(balance.cut_pairs) / (params.topk / 128);
+        const double remaining = std::max(double(balance.heavy_rows - 1),
+            balance.heavy_rows - balance.split * prefix);
+        // Multiple full SM waves use the same prefix/resume ownership rule.
+        const double waves = cute::ceil_div(slots, cus) * prefix +
+            cute::ceil_div(grid, cus) * remaining;
+        if (waves < best.waves) best = {grid, balance, waves};
+    }
+    return best;
+}
+}  // namespace
+
+bool use_sparse_prefill_h128_head_tiles(const SparsePrefillParams& params) {
+    if (params.h_q != 128 || params.topk != 8320 ||
+        int64_t(params.stride_q_s_q) != 128 * int64_t(params.stride_q_h_q))
+        return false;
+    const int cus = get_num_sm(get_current_device());
+    const auto schedule = h128_head_pair_schedule(params, cus);
+    const int64_t native_waves = (int64_t(params.s_q) + cus - 1) / cus;
+    // Relative M890P CTA costs, including the candidate-head reduction.
+    constexpr int h64_cost = 100;
+    constexpr int h128_cost = 197;
+    return schedule.waves * h64_cost < native_waves * h128_cost;
+}
+
+void run_sparse_prefill_h128_head_tiles(SparsePrefillParams& params, void* head_max_work) {
+    using namespace flashmla::dsa::hs64;
+    FLASH_ASSERT(params.h_q == 128 && params.h_kv == 1 && params.d_qk == 512);
+    FLASH_ASSERT(int64_t(params.stride_q_s_q) == 128 * int64_t(params.stride_q_h_q));
+    SparsePrefillParams view = params;
+    view.s_q = 2 * params.s_q;
+    view.h_q = 64;
+    view.stride_q_s_q = 64 * params.stride_q_h_q;
+    view.head_max = head_max_work;
+    const auto schedule = h128_head_pair_schedule(params, get_num_sm(get_current_device()));
+    if (schedule.balance.split >= 2)
+        launch_balanced_prefill_hs64<true, true>(view, schedule.grid, schedule.balance);
+    else
+        launch_sparse_prefill_hs64<512, 89, true, false, true, true>(view, view.s_q);
+    const int64_t count = int64_t(params.s_q) * params.topk;
+    merge_h128_head_tasks<256><<<cute::ceil_div(count, int64_t{256}), 256, 0, params.stream>>>(
+        static_cast<cutlass::bfloat16_t*>(params.head_max),
+        static_cast<const cutlass::bfloat16_t*>(head_max_work),
+        params.topk_length, params.s_q, params.topk);
+    CHECK_CUDA_KERNEL_LAUNCH();
+}
