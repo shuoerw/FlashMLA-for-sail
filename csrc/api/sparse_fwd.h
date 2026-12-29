@@ -10,6 +10,11 @@
 template<typename T>
 void run_sparse_prefill_fwd_dispatch(SparsePrefillParams &params);
 
+namespace flashmla::dsa::hs64 {
+// Use the HS64 reduction order for eligible pairs of 64-head tiles.
+bool try_h128_as_head_pairs(SparsePrefillParams &params);
+}
+
 bool use_sparse_prefill_h128_head_tiles(const SparsePrefillParams &params);
 void run_sparse_prefill_h128_head_tiles(SparsePrefillParams &params, void* head_max_work);
 
@@ -140,7 +145,7 @@ sparse_attn_prefill_impl(
     ppu::fmha::ProfilingInterface::Instance().instrument(true, fmha_prof_params);
     if (head_max_work.defined())
         run_sparse_prefill_h128_head_tiles(params, head_max_work.data_ptr());
-    else
+    else if (!flashmla::dsa::hs64::try_h128_as_head_pairs(params))
         run_sparse_prefill_fwd_dispatch<cutlass::bfloat16_t>(params);
     ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
 

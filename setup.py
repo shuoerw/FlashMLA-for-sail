@@ -42,6 +42,7 @@ def get_sources():
         "csrc/ppu/decode/sparse/instantiations/fused_v41_h64_bf16.cu",
         "csrc/ppu/decode/sparse/instantiations/fused_v41_h128_bf16.cu",
         "csrc/ppu/decode/sparse/instantiations/sparse_decode_wg_hs64_bf16.cu",
+        "csrc/ppu/decode/sparse/instantiations/sparse_h128_head_pair.cu",
         "csrc/ppu/decode/sparse/instantiations/sparse_decode_wg_bf16.cu",
         "csrc/ppuxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu",
         "csrc/ppuxx/decode/combine/instantiations/mla_combine_bf16.cu",

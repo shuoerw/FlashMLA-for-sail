@@ -11,6 +11,7 @@
 
 #include "prefill/sparse/sparse_prefill_wg.cuh"
 #include "prefill/sparse/sparse_prefill_std.cuh"
+#include "prefill/sparse/sparse_prefill_h128_verify.cuh"
 
 namespace flashmla::dsa::hs64 {
 
@@ -19,6 +20,42 @@ template<int HeadDim, int Arch>
 void run_flash_sparse_prefill_fwd_hs64(SparsePrefillParams &params);
 
 } // namespace flashmla::dsa::hs64
+
+namespace flash {
+
+// Keep both halves of the reduction over each 64-key block on the same
+// warps. Smaller groups of heads give the last wave more independent CTAs.
+inline void run_h128_shared_kv(SparsePrefillParams &params, int num_sms) {
+    using T = cutlass::bfloat16_t;
+    const int tail_rows = params.s_q % num_sms;
+    if (tail_rows == 0 || 2 * tail_rows > num_sms) {
+        run_flash_sparse_prefill_fwd<H128SharedKvTraits, true>(params);
+        return;
+    }
+
+    auto main = params;
+    main.s_q -= tail_rows;
+    run_flash_sparse_prefill_fwd<H128SharedKvTraits, true>(main);
+
+    auto tail = params;
+    tail.s_q = tail_rows;
+    const int64_t first = main.s_q;
+    const int64_t first_head = first * params.h_q;
+    tail.q = static_cast<T *>(params.q) + first * params.stride_q_s_q;
+    tail.indices += first * params.stride_indices_s_q;
+    tail.topk_length += first;
+    tail.out = static_cast<T *>(params.out) + first_head * params.d_v;
+    tail.max_logits = static_cast<float *>(params.max_logits) + first_head;
+    tail.lse = static_cast<float *>(params.lse) + first_head;
+
+    if (4 * tail_rows <= num_sms) {
+        run_flash_sparse_prefill_fwd<H128TailTraits<32>, true>(tail);
+    } else {
+        run_flash_sparse_prefill_fwd<H128TailTraits<64>, true>(tail);
+    }
+}
+
+} // namespace flash
 
 template<typename T>
 void run_sparse_prefill_fwd_dispatch(SparsePrefillParams& params) {
@@ -104,6 +141,40 @@ void run_sparse_prefill_fwd_dispatch(SparsePrefillParams& params) {
             }
         });
         return;
+    }
+
+    // Keep the existing head-max and warp-interleaved paths above.
+    // For the remaining H128 tiles, share KV without changing the 64-key
+    // softmax update or the order of the PV accumulation.
+    if constexpr (std::is_same_v<T, cutlass::bfloat16_t>) {
+        if (params.h_q == 128 && params.d_qk == 512 && params.d_v == 512 &&
+            params.topk_length && (params.topk == 2176 || params.topk == 8320) &&
+            params.s_q >= 32 && params.s_kv > 0) {
+            const auto *props = at::cuda::getCurrentDeviceProperties();
+            if (props->major == 8 && props->minor == 9 && props->multiProcessorCount == 39) {
+                // Before the candidate list fills up, many causal rows are short.
+                // Use one CTA per row, keeping the 64-key accumulation order.
+                if (params.s_q >= 512 && params.s_kv < params.topk && params.h_kv == 1 &&
+                    params.stride_q_h_q == 512 && params.stride_q_s_q == 128 * 512 &&
+                    params.stride_kv_s_kv == 512) {
+                    flash::run_h128_prefill_rows(params);
+                    return;
+                }
+                // Exact 160-row decomposition for a 39-CU device. The
+                // head-max and warp-interleaved paths have priority above.
+                if (params.s_q == 160 && params.stride_q_h_q == 512 &&
+                    params.stride_q_s_q == 128 * 512 && params.stride_kv_s_kv == 512) {
+                    if (params.topk == 8320) {
+                        flash::run_h128_verify<true>(params);
+                    } else {
+                        flash::run_h128_verify<false>(params);
+                    }
+                    return;
+                }
+                flash::run_h128_shared_kv(params, props->multiProcessorCount);
+                return;
+            }
+        }
     }
 
     constexpr bool USE_MMA_M8 = 0;

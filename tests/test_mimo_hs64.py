@@ -11,6 +11,53 @@ def _bits(tensor):
     return tensor.contiguous().view(dtype)
 
 
+@pytest.mark.parametrize(
+    "rows,kv_rows",
+    [(r, 16384) for r in (20, 24, 28, 29, 32, 36, 38, 39)]
+    + [(20, 256), (24, 512), (28, 768), (31, 769), (32, 1024), (36, 4096)],
+)
+@pytest.mark.parametrize("width", [2176, 8320])
+@torch.inference_mode()
+def test_h128_first_partial_wave(rows, kv_rows, width):
+    if not torch.cuda.is_available() or "M890" not in torch.cuda.get_device_name():
+        pytest.skip("requires an M890P")
+    if torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count != 39:
+        pytest.skip("requires 39 CUs")
+
+    torch.manual_seed(512)
+    q = torch.randn(rows, 128, 512, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(kv_rows, 1, 512, device="cuda", dtype=q.dtype)
+    ids = torch.randint(kv.size(0), (rows, 1, width), device="cuda", dtype=torch.int32)
+    lengths = torch.full((rows,), min(kv_rows, width), device="cuda", dtype=torch.int32)
+    sink = torch.randn(128, device="cuda") if width == 2176 else None
+
+    def forward(heads):
+        return flash_mla_sparse_fwd(
+            q[:, heads], kv, ids, 512**-0.5, topk_length=lengths,
+            attn_sink=sink[heads] if sink is not None else None,
+        )
+
+    forward(slice(None))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = forward(slice(None))
+
+    def check():
+        graph.replay()
+        left, right = forward(slice(0, 64)), forward(slice(64, 128))
+        for output, a, b in zip(actual, left, right):
+            assert torch.equal(_bits(output), _bits(torch.cat((a, b), dim=1)))
+
+    check()
+    # Replay the same graph with independent rows, then restore full lengths.
+    lengths[::3] = 0
+    lengths[1::3] = 65
+    ids[:, :, 11::23] = -1
+    check()
+    lengths.fill_(min(kv_rows, width))
+    check()
+
+
 @pytest.mark.parametrize("rows", range(128, 257, 4))
 @pytest.mark.parametrize("width,store_max", [(8320, False), (8320, True), (2176, False)])
 @pytest.mark.parametrize("strided", [False, True])

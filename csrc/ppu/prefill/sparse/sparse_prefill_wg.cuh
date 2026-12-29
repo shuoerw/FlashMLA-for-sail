@@ -33,6 +33,15 @@ using cutlass::arch::NamedBarrier;
 
 namespace flashmla::sparse_prefill {
 
+// Keep register use and issue order unchanged for other WG specializations.
+struct LongPrefillTraits : DSA_Traits<cutlass::bfloat16_t, 512, 89> {};
+template <typename T>
+inline constexpr bool kLongPrefill = std::is_same_v<T, LongPrefillTraits>;
+
+__forceinline__ __device__ bool warp_needs_scale(float scale) {
+    return __any_sync(0xffffffffu, scale != 1.0f);
+}
+
 static constexpr float MAX_INIT_VAL_SM = -1e30f;
 static constexpr float MAX_INIT_VAL = -1e33f;
 
@@ -144,7 +153,8 @@ __forceinline__ __device__ void dsa_compute_K_addr(
     bool is_token_valid = true;
     if constexpr (!query_all_valid)
         is_token_valid = token_idx >= 0 && token_idx < params.s_kv;
-    precomp_ptr = gK_base + token_idx * (int64_t)params.stride_kv_s_kv + (idx_in_warpgroup % 8) * 8;
+    const int64_t stride = kLongPrefill<T> ? 512 : params.stride_kv_s_kv;
+    precomp_ptr = gK_base + token_idx * stride + (idx_in_warpgroup % 8) * 8;
     precomp_valid = is_token_valid;
     // Same flag value as the legacy inline write points: per-token validity with
     // the topk_length right border folded in (absolute topk position
@@ -165,7 +175,7 @@ __forceinline__ __device__ void dsa_compute_K_addr(
 // __ldg prefetch of the NEXT block's token index. No address math, no vi store.
 // DO_PREFETCH=false is for the prolog (which does its own guarded prefetch of
 // the next two block indices).
-template<int S, int E, typename T, bool DO_PREFETCH = true,
+template<int S, int E, typename T, bool DO_PREFETCH = true, bool FullPairs = false,
          typename TiledCopy, typename Engine0, typename Layout0,
          typename Engine1, typename Layout1, typename RawK>
 __forceinline__ __device__ void dsa_issue_K_load(
@@ -191,7 +201,12 @@ __forceinline__ __device__ void dsa_issue_K_load(
         // [Even-align] guard by the REAL block count: a padding block (beyond
         // real_end_block_idx) has no backing gIndices memory, so fabricate
         // token_idx = -1 -> invalid -> pred=false cp.async + vi-flag=false.
-        if (prefetch_block < real_end_block_idx) {
+        if constexpr (kLongPrefill<T> && FullPairs) {
+            // Only the lookahead past the final complete pair needs clamping.
+            // Its value is discarded, and the load must stay inside this row.
+            const int block = min(prefetch_block, real_end_block_idx - 1);
+            nxt_token_idx = __ldg(gIndices_ptr + block * T::kBlockN);
+        } else if (prefetch_block < real_end_block_idx) {
             nxt_token_idx = __ldg(gIndices_ptr + prefetch_block * T::kBlockN);
         } else {
             nxt_token_idx = -1;
@@ -378,7 +393,15 @@ __forceinline__ __device__ void dsa_warpgroup_cooperative_qkt_gemm(
 #endif
 
     #define PREFILL_WG_QKT_GEMM_ONE_TILE(TILE_IDX) \
-        if constexpr(T::kCacheLastQ && TILE_IDX == T::NUM_TILES - 1) { \
+        if constexpr (kLongPrefill<T> && TILE_IDX == 0) { \
+            qkt_gemm_one_tile_rQ(tiled_mma, smem_tiled_copy_K, smem_thr_copy_K, \
+                    rQ8(_, _, _, _0{}), sKV0_tiled(_, _, Int<TILE_IDX>{}), thr_mma_sKV0_tiled(_, _, _, Int<TILE_IDX>{}), \
+                    rP, idx_in_warpgroup); \
+        } else if constexpr (kLongPrefill<T> && TILE_IDX == 4) { \
+            qkt_gemm_one_tile_rQ(tiled_mma, smem_tiled_copy_K, smem_thr_copy_K, \
+                    rQ8(_, _, _, _1{}), sKV1_tiled(_, _, Int<TILE_IDX>{}), thr_mma_sKV1_tiled(_, _, _, Int<TILE_IDX>{}), \
+                    rP, idx_in_warpgroup); \
+        } else if constexpr(T::kCacheLastQ && TILE_IDX == T::NUM_TILES - 1) { \
             qkt_gemm_one_tile_rQ(tiled_mma, smem_tiled_copy_K, smem_thr_copy_K, \
                     rQ8, sKV1_tiled(_, _, Int<TILE_IDX>{}), thr_mma_sKV1_tiled(_, _, _, Int<TILE_IDX>{}), \
                     rP, idx_in_warpgroup); \
@@ -539,6 +562,7 @@ template<
     typename EngineVI, typename LayoutVI
 >
 __forceinline__ __device__ auto wg0_bunch_0(
+    float output_scale[2],
     Tensor<Engine1, Layout1> &rP0,
     Tensor<Engine2, Layout2> &rO0,
     Tensor<Engine3, Layout3> &sScale0,
@@ -599,6 +623,8 @@ __forceinline__ __device__ auto wg0_bunch_0(
             cur_max *= row_scale;
             float new_max = max(sM(row_idx), cur_max);
             float scale_for_old = exp2f(sM(row_idx) - new_max);
+            if constexpr (kLongPrefill<T>)
+                output_scale[local_row_idx] = scale_for_old;
 
             __syncwarp(); // Make sure all reads have finished before updating sM
 
@@ -648,6 +674,8 @@ __forceinline__ __device__ auto wg0_bunch_0(
             cur_max *= row_scale;
             float new_max = max(sM(row_idx), cur_max);
             float scale_for_old = exp2f(sM(row_idx) - new_max);
+            if constexpr (kLongPrefill<T>)
+                output_scale[local_row_idx] = scale_for_old;
             __syncwarp();   // Make sure all reads have finished before updating sM
             if (idx_in_warpgroup%4 == 0) {
                 sScale0(row_idx) = scale_for_old;
@@ -681,6 +709,7 @@ template<
     typename EngineVI, typename LayoutVI
 >
 __forceinline__ __device__ auto wg1_bunch_0(
+    float output_scale[2],
     Tensor<Engine1, Layout1> &sScale1,
     Tensor<Engine2, Layout2> &rO1,
     Tensor<Engine3, Layout3> &sM,
@@ -732,6 +761,8 @@ __forceinline__ __device__ auto wg1_bunch_0(
 
             // Scale O
             float cur_scale_for_o1 = scale_for_old * sScale0(row_idx);
+            if constexpr (kLongPrefill<T>)
+                output_scale[local_row_idx] = cur_scale_for_o1;
 
             // Update rL
             rL[local_row_idx] = rL[local_row_idx]*cur_scale_for_o1 + cur_sum;
@@ -772,6 +803,8 @@ __forceinline__ __device__ auto wg1_bunch_0(
 
             // Scale O
             float cur_scale_for_o1 = scale_for_old * sScale0(row_idx);
+            if constexpr (kLongPrefill<T>)
+                output_scale[local_row_idx] = cur_scale_for_o1;
 
             // Update rL
             rL[local_row_idx] = rL[local_row_idx]*cur_scale_for_o1 + cur_sum;
@@ -982,6 +1015,10 @@ __forceinline__ __device__ void wg0_rescale_rO0(
     for (int local_row_idx = 0; local_row_idx < 2; ++local_row_idx) {
         int row_idx = get_AorC_row_idx(local_row_idx, idx_in_warpgroup);
         float scale_factor = sScale1(row_idx);
+        if constexpr (kLongPrefill<T>) {
+            if (!warp_needs_scale(scale_factor))
+                continue;
+        }
         CUTLASS_PRAGMA_UNROLL
         if constexpr (T::Arch_value == 80) {
             for (int i = local_row_idx ? 4 : 0; i < size(rO0); i += 8) {
@@ -1008,6 +1045,7 @@ template<
     typename Engine2, typename Layout2
 >
 __forceinline__ __device__ void wg1_scale0_rO1(
+    const float output_scale[2],
     Tensor<Engine0, Layout0> &rO1,
     Tensor<Engine1, Layout1> &sScale0,
     Tensor<Engine2, Layout2> &sScale1,
@@ -1016,7 +1054,12 @@ __forceinline__ __device__ void wg1_scale0_rO1(
     CUTLASS_PRAGMA_UNROLL
     for (int local_row_idx = 0; local_row_idx < 2; ++local_row_idx) {
         int row_idx = get_AorC_row_idx(local_row_idx, idx_in_warpgroup);
-        float scale_factor = sScale0(row_idx) * sScale1(row_idx);
+        const float scale_factor = kLongPrefill<T>
+            ? output_scale[local_row_idx] : sScale0(row_idx) * sScale1(row_idx);
+        if constexpr (kLongPrefill<T>) {
+            if (!warp_needs_scale(scale_factor))
+                continue;
+        }
         CUTLASS_PRAGMA_UNROLL
         if constexpr (T::Arch_value == 80) {
             for (int i = local_row_idx ? 4 : 0; i < size(rO1); i += 8) {
@@ -1040,6 +1083,7 @@ template<
     typename Engine1, typename Layout1
 >
 __forceinline__ __device__ void wg0_scale0_rO0(
+    const float output_scale[2],
     Tensor<Engine0, Layout0> &rO0,
     Tensor<Engine1, Layout1> &sScale0,
     int idx_in_warpgroup
@@ -1047,7 +1091,7 @@ __forceinline__ __device__ void wg0_scale0_rO0(
     CUTLASS_PRAGMA_UNROLL
     for (int local_row_idx = 0; local_row_idx < 2; ++local_row_idx) {
         int row_idx = get_AorC_row_idx(local_row_idx, idx_in_warpgroup);
-        float scale_factor = sScale0[row_idx];
+        const float scale_factor = kLongPrefill<T> ? output_scale[local_row_idx] : sScale0[row_idx];
         CUTLASS_PRAGMA_UNROLL
         if constexpr (T::Arch_value == 80) {
             for (int i = local_row_idx ? 4 : 0; i < size(rO0); i += 8) {
@@ -1297,30 +1341,40 @@ __forceinline__ __device__ void dsa_wg0_subroutine(
     }
 #endif
 
+    // The third KV slot is free. Overlap its fill with the current softmax.
+    auto issue_next_k0 = [&]() __attribute__((always_inline)) {
+        if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST) {
+#if DSA_SIM_AIU
+            auto gmem_thr_copy_K = tiled_copy.get_thread_slice(sim_cross_tid);
+            Tensor tKsK0 = gmem_thr_copy_K.partition_D(nxt_sKSim0);
+#else
+            auto gmem_thr_copy_K = tiled_copy.get_thread_slice(idx_in_warpgroup);
+            Tensor tKsK0 = gmem_thr_copy_K.partition_D(nxt_sK0);
+#endif
+            dsa_issue_K_load<0, 4, T, true, query_all_valid>(tiled_copy, tKgK, tKsK0, &barriers_K0[0],
+                nxt_sK0, idx_in_warpgroup, precomp_ptr0, precomp_valid0,
+                gIndices_ptr, nxt_block0, real_end_block_idx, nxt_token_idx0);
+        }
+    };
+    if constexpr (kLongPrefill<T>)
+        issue_next_k0();
+
     if constexpr (T::kStoreHeadMax)
         reduce_head_max<T>(rP0, 0, idx_in_warpgroup);
 
-    Tensor rPb = wg0_bunch_0< T, IS_BLK0_LAST || IS_BLK1_LAST, query_all_valid> (rP0, rO0, sScale0, sM, rL,
+    // Keep the local scale in registers. The other group still reads the shared copy.
+    float output_scale[2];
+    Tensor rPb = wg0_bunch_0< T, IS_BLK0_LAST || IS_BLK1_LAST, query_all_valid> (output_scale, rP0, rO0, sScale0, sM, rL,
         params.sm_scale_div_log2, start_token_idx, idx_in_warpgroup,
         smem_valid_indices, (block_idx/2)%2
     );
     NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::sScale0Ready);
 
-    if constexpr (!IS_BLK0_LAST && !IS_BLK1_LAST) {
-#if DSA_SIM_AIU
-        auto gmem_thr_copy_K = tiled_copy.get_thread_slice(sim_cross_tid);
-        Tensor tKsK0 = gmem_thr_copy_K.partition_D(nxt_sKSim0);
-#else
-        auto gmem_thr_copy_K = tiled_copy.get_thread_slice(idx_in_warpgroup);
-        Tensor tKsK0 = gmem_thr_copy_K.partition_D(nxt_sK0);
-#endif
-        dsa_issue_K_load<0, 4, T>(tiled_copy, tKgK, tKsK0, &barriers_K0[0],
-            nxt_sK0, idx_in_warpgroup, precomp_ptr0, precomp_valid0,
-            gIndices_ptr, nxt_block0, real_end_block_idx, nxt_token_idx0);
-    }
+    if constexpr (!kLongPrefill<T>)
+        issue_next_k0();
 
     // Issue rO0 += rPb @ sV0L
-    wg0_scale0_rO0<T>(rO0, sScale0, idx_in_warpgroup);
+    wg0_scale0_rO0<T>(output_scale, rO0, sScale0, idx_in_warpgroup);
     dsa_warpgroup_cooperative_pv_gemm_localP<T>(rPb, sV0L, rO0, idx_in_warpgroup, wg_idx);
 
     // Wait for warpgroup 1, rescale P0, notify warpgroup 1
@@ -1328,7 +1382,8 @@ __forceinline__ __device__ void dsa_wg0_subroutine(
     if constexpr (T::kStoreHeadMax)
         store_head_max<T>(params, start_token_idx, seqlen_k, 0, idx_in_warpgroup);
 
-    if (!IS_BLK0_LAST && !IS_BLK1_LAST && __builtin_expect(block_idx + 3 < end_block_idx, true)) {
+    if (!IS_BLK0_LAST && !IS_BLK1_LAST
+        && (kLongPrefill<T> || __builtin_expect(block_idx + 3 < end_block_idx, true))) {
 #if DSA_SIM_AIU
         auto gmem_thr_copy_K = tiled_copy.get_thread_slice(sim_cross_tid);
         Tensor tKsK1 = gmem_thr_copy_K.partition_D(nxt_sKSim1);
@@ -1336,12 +1391,20 @@ __forceinline__ __device__ void dsa_wg0_subroutine(
         auto gmem_thr_copy_K = tiled_copy.get_thread_slice(idx_in_warpgroup);
         Tensor tKsK1 = gmem_thr_copy_K.partition_D(nxt_sK1);
 #endif
-        dsa_issue_K_load<0, 4, T>(tiled_copy, tKgK, tKsK1, &barriers_K1[0],
+        dsa_issue_K_load<0, 4, T, true, query_all_valid>(tiled_copy, tKgK, tKsK1, &barriers_K1[0],
             nxt_sK1, idx_in_warpgroup, precomp_ptr1, precomp_valid1,
             gIndices_ptr, nxt_block1, real_end_block_idx, nxt_token_idx1);
     }
 
-    wg0_scale_rP0<T>(sScale1, rP0, rPb, idx_in_warpgroup);
+    // rPb already contains BF16(rP0). Recompute it from FP32 only when
+    // the second warp group raised a row maximum in this warp.
+    if constexpr (kLongPrefill<T>) {
+        const int row = get_AorC_row_idx(0, idx_in_warpgroup);
+        if (__any_sync(0xffffffffu, (sScale1(row) != 1.0f) | (sScale1(row + 8) != 1.0f)))
+            wg0_scale_rP0<T>(sScale1, rP0, rPb, idx_in_warpgroup);
+    } else {
+        wg0_scale_rP0<T>(sScale1, rP0, rPb, idx_in_warpgroup);
+    }
     save_rP0_to_sP<T>(rPb, sP0, idx_in_warpgroup);
 
     NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::sP0Ready);
@@ -1368,12 +1431,12 @@ __forceinline__ __device__ void dsa_wg0_subroutine(
         // vi slot (block_idx/2)%2 == ((block_idx+4)/2)%2 -- the same slot the
         // top-of-subroutine softmax read for block_idx; that read is already
         // done, so the in-place slot reuse is safe. 
-        if (block_idx + 4 < end_block_idx) {
+        if ((kLongPrefill<T> && query_all_valid) || block_idx + 4 < end_block_idx) {
             dsa_compute_K_addr<T, true, query_all_valid>(params, gK_base, nxt_token_idx0, block_idx + 4, seqlen_k, idx_in_warpgroup,
                 smem_valid_indices, (block_idx/2)%2, precomp_ptr0, precomp_valid0);
         }
         // block_idx+5 (odd, WG1-owned): address only 
-        if (block_idx + 5 < end_block_idx) {
+        if ((kLongPrefill<T> && query_all_valid) || block_idx + 5 < end_block_idx) {
             dsa_compute_K_addr<T, false, query_all_valid>(params, gK_base, nxt_token_idx1, block_idx + 5, seqlen_k, idx_in_warpgroup,
                 smem_valid_indices, 0, precomp_ptr1, precomp_valid1);
         }
@@ -1385,10 +1448,18 @@ __forceinline__ __device__ void dsa_wg0_subroutine(
         dsa_warpgroup_cooperative_qkt_gemm<T, 2>(sQ, nxt_sK0, nxt_sK1, rP0, rQ8, barriers_K0, cur_phase_K0, idx_in_warpgroup, wg_idx);
     }
 
-    kv_idx = (kv_idx + 2) % 3;
-    cur_sK0 = sK(_, _, kv_idx);
-    cur_sK1 = sK(_, _, (kv_idx + 1) % 3);
-    nxt_sK0 = sK(_, _, (kv_idx + 2) % 3);
+    if constexpr (kLongPrefill<T>) {
+        const int prev = kv_idx;
+        kv_idx = prev == 0 ? 2 : prev - 1;
+        cur_sK0 = sK(_, _, kv_idx);
+        cur_sK1 = sK(_, _, prev);
+        nxt_sK0 = sK(_, _, prev == 2 ? 0 : prev + 1);
+    } else {
+        kv_idx = (kv_idx + 2) % 3;
+        cur_sK0 = sK(_, _, kv_idx);
+        cur_sK1 = sK(_, _, (kv_idx + 1) % 3);
+        nxt_sK0 = sK(_, _, (kv_idx + 2) % 3);
+    }
 }
 
 template <
@@ -1488,7 +1559,7 @@ __forceinline__ __device__ void dsa_wg1_subroutine(
         auto gmem_thr_copy_K = tiled_copy.get_thread_slice(idx_in_warpgroup);
         Tensor tKsK1 = gmem_thr_copy_K.partition_D(nxt_sK1);
 #endif
-        dsa_issue_K_load<4, T::NUM_TILES, T>(tiled_copy, tKgK, tKsK1, &barriers_K1[1],
+        dsa_issue_K_load<4, T::NUM_TILES, T, true, query_all_valid>(tiled_copy, tKgK, tKsK1, &barriers_K1[1],
             nxt_sK1, idx_in_warpgroup, precomp_ptr0, precomp_valid0,
             gIndices_ptr, nxt_block1, real_end_block_idx, nxt_token_idx1);
     }
@@ -1507,7 +1578,9 @@ __forceinline__ __device__ void dsa_wg1_subroutine(
     if constexpr (T::kStoreHeadMax && !IS_BLK0_LAST)
         store_head_max<T>(params, start_token_idx + T::kBlockN, seqlen_k, 1, idx_in_warpgroup);
 
-    Tensor rP1b = wg1_bunch_0<T, IS_BLK0_LAST, IS_BLK1_LAST>(sScale1, rO1, sM, rL,
+    // Keep the local scale in registers. The other group still reads the shared copy.
+    float output_scale[2];
+    Tensor rP1b = wg1_bunch_0<T, IS_BLK0_LAST, IS_BLK1_LAST>(output_scale, sScale1, rO1, sM, rL,
         sScale0, rP1, params.sm_scale_div_log2, start_token_idx+T::kBlockN, idx_in_warpgroup,
         smem_valid_indices, 2+(block_idx/2)%2, r_cur_max
     );
@@ -1520,7 +1593,7 @@ __forceinline__ __device__ void dsa_wg1_subroutine(
     }
     NamedBarrier::arrive(T::NUM_THREADS, NamedBarriers::sScale1Ready);
 
-    wg1_scale0_rO1<T>(rO1, sScale0, sScale1, idx_in_warpgroup);
+    wg1_scale0_rO1<T>(output_scale, rO1, sScale0, sScale1, idx_in_warpgroup);
     if constexpr (!IS_BLK0_LAST) {
         dsa_warpgroup_cooperative_pv_gemm_localP<T>(rP1b, sV1R, rO1, idx_in_warpgroup, wg_idx);
     }
@@ -1536,7 +1609,7 @@ __forceinline__ __device__ void dsa_wg1_subroutine(
         auto gmem_thr_copy_K = tiled_copy.get_thread_slice(idx_in_warpgroup);
         Tensor tKsK0 = gmem_thr_copy_K.partition_D(nxt_sK0);
 #endif
-        dsa_issue_K_load<4, T::NUM_TILES, T>(tiled_copy, tKgK, tKsK0, &barriers_K0[1],
+        dsa_issue_K_load<4, T::NUM_TILES, T, true, query_all_valid>(tiled_copy, tKgK, tKsK0, &barriers_K0[1],
             nxt_sK0, idx_in_warpgroup, precomp_ptr1, precomp_valid1,
             gIndices_ptr, nxt_block0, real_end_block_idx, nxt_token_idx0);
     }
@@ -1547,12 +1620,12 @@ __forceinline__ __device__ void dsa_wg1_subroutine(
         // this iteration's bunch_0_pre/wg1_bunch_0 read for block_idx+1; that
         // read is already done (top of the subroutine), so the in-place slot
         // reuse is safe. 
-        if (block_idx + 5 < end_block_idx) {
+        if ((kLongPrefill<T> && query_all_valid) || block_idx + 5 < end_block_idx) {
             dsa_compute_K_addr<T, true, query_all_valid>(params, gK_base, nxt_token_idx1, block_idx + 5, seqlen_k, idx_in_warpgroup,
                 smem_valid_indices, 2+(block_idx/2)%2, precomp_ptr0, precomp_valid0);
         }
         // block_idx+4 (even, WG0-owned): address only
-        if (block_idx + 4 < end_block_idx) {
+        if ((kLongPrefill<T> && query_all_valid) || block_idx + 4 < end_block_idx) {
             dsa_compute_K_addr<T, false, query_all_valid>(params, gK_base, nxt_token_idx0, block_idx + 4, seqlen_k, idx_in_warpgroup,
                 smem_valid_indices, 0, precomp_ptr1, precomp_valid1);
         }
@@ -1571,10 +1644,18 @@ __forceinline__ __device__ void dsa_wg1_subroutine(
         dsa_warpgroup_cooperative_qkt_gemm<T, 1>(sQ, nxt_sK0, nxt_sK1, rP1, rQ8, barriers_K1, cur_phase_K1, idx_in_warpgroup, wg_idx);
     }
 
-    kv_idx = (kv_idx + 2) % 3;
-    cur_sK1 = sK(_, _, kv_idx);
-    cur_sK0 = sK(_, _, (kv_idx + 1) % 3);
-    nxt_sK1 = sK(_, _, (kv_idx + 2) % 3);
+    if constexpr (kLongPrefill<T>) {
+        const int prev = kv_idx;
+        kv_idx = prev == 0 ? 2 : prev - 1;
+        cur_sK1 = sK(_, _, kv_idx);
+        cur_sK0 = sK(_, _, prev);
+        nxt_sK1 = sK(_, _, prev == 2 ? 0 : prev + 1);
+    } else {
+        kv_idx = (kv_idx + 2) % 3;
+        cur_sK1 = sK(_, _, kv_idx);
+        cur_sK0 = sK(_, _, (kv_idx + 1) % 3);
+        nxt_sK1 = sK(_, _, (kv_idx + 2) % 3);
+    }
 }
 
 __forceinline__ __device__ int get_mask_len(const SparsePrefillParams &params, int m_block_idx, int local_seq_q_idx) {
@@ -1841,9 +1922,21 @@ flash_sparse_prefill_fwd_wg_kernel(__grid_constant__ const KernelParams params) 
             T::finish_q(params, m_block_idx, sQ, tidx, fused_q_position);
         }
 
-        // rQ8 stores the last tile of Q (tile 8 for 576, tile 7 for 512) to leave smem room for sP0/sP1
-        Tensor rQ8 = make_tensor<InputT>(Shape<Shape<_2, _2, _2>, _1, _4>{});
-        if constexpr (T::kCacheLastQ) {
+        // Cache the first Q tile of each half (0 and 4) across the KV loop.
+        // Other layouts may need the last tile saved before sP aliases sQ.
+        using QTile = Shape<Shape<_2, _2, _2>, _1, _4>;
+        using CachedQ = std::conditional_t<kLongPrefill<T>,
+            Shape<Shape<_2, _2, _2>, _1, _4, _2>, QTile>;
+        Tensor rQ8 = make_tensor<InputT>(CachedQ{});
+        if constexpr (kLongPrefill<T>) {
+            static_assert(!T::kCacheLastQ);
+            auto load = make_tiled_copy_A(typename T::SmemCopyAtomQ{}, tiled_mma);
+            auto thr = load.get_thread_slice(idx_in_warpgroup / 32 * 32);
+            auto tiles = flat_divide(sQ, Shape<Int<T::BLOCK_SIZE_M>, _64>{})(_, _, _0{}, _);
+            auto frag = thr.partition_S(make_mix_tensor_like(tiles));
+            cute::copy(load, frag(_, _, _, _0{}), rQ8(_, _, _, _0{}));
+            cute::copy(load, frag(_, _, _, _4{}), rQ8(_, _, _, _1{}));
+        } else if constexpr (T::kCacheLastQ) {
             retrieve_rP_from_sP<T>(rQ8, local_tile(sQ, Shape<_128, _64>{}, Coord<_0, Int<T::NUM_TILES - 1>>{}), idx_in_warpgroup);
         }
 
@@ -2036,6 +2129,17 @@ void run_flash_sparse_prefill_fwd_wg(SparsePrefillParams &params) {
     using T = std::conditional_t<StoreHeadMax, HeadMaxDSATraits<Base>, Base>;
 
     auto mla_kernel = &flash_sparse_prefill_fwd_wg_kernel<T, true, true>;
+    if constexpr (Arch == 89 && HEAD_DIM == 512 && !StoreHeadMax &&
+                  std::is_same_v<InputT, cutlass::bfloat16_t>) {
+        if (params.h_q == 128 && params.h_kv == 1 && params.d_v == 512 &&
+            params.s_q >= 512 && params.s_kv >= params.topk && params.topk_length &&
+            (params.topk == 2176 || params.topk == 8320) && params.stride_kv_s_kv == 512) {
+            const auto *props = at::cuda::getCurrentDeviceProperties();
+            if (props->major == 8 && props->minor == 9 && props->multiProcessorCount == 39)
+                mla_kernel = &flash_sparse_prefill_fwd_wg_kernel<
+                    flashmla::sparse_prefill::LongPrefillTraits, true, true>;
+        }
+    }
     // Short D512 rows benefit from compiling only the masked body.
     if (HEAD_DIM == 512 && params.topk < 4 * (2 * T::kBlockN))
         mla_kernel = &flash_sparse_prefill_fwd_wg_kernel<T, true, false>;

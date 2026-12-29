@@ -270,6 +270,9 @@ template<typename T>
 inline constexpr bool kHs64StoreHeadMax<T, std::void_t<decltype(T::kStoreHeadMax)>> =
     T::kStoreHeadMax;
 
+template<typename T>
+inline constexpr bool kHs64PairedRows = kHs64HeadPairQueries<T> && !kHs64StoreHeadMax<T>;
+
 template<typename T, typename KvOffset>
 struct Hs64KvOffsetTraits : T {
     using kv_offset_t = KvOffset;
@@ -5849,7 +5852,24 @@ __forceinline__ __device__ void hs64_attention(
         }();
         if constexpr (kHs64PrefillGroupedQueries<T>) {
             if constexpr (!T::kMultiPrefillHeadTiles) {
-                if constexpr (Phase == Hs64Phase::Prefix) {
+                if constexpr (kHs64PairedRows<T>) {
+                    // Pair adjacent CTAs to issue both halves of one row together.
+                    const int head_half = blockIdx.x & 1;
+                    // Reconstruct the active grid from the number of complete rows
+                    // and the tail. The launch reserves a CTA per head tile so a
+                    // replay with uneven row lengths can use the full grid.
+                    const int grid = (params.b - balance.tail) / (balance.heavy_rows - 1) / 2;
+                    const int block = blockIdx.x / 2;
+                    const int rows = (params.b / 2) / grid;
+                    const int extra = (params.b / 2) % grid;
+                    if constexpr (Phase == Hs64Phase::Prefix) {
+                        const int owner = block / balance.split;
+                        begin_idx = end_idx = 2 * (block + owner * (balance.heavy_rows - balance.split)) + head_half;
+                    } else {
+                        begin_idx = 2 * (block * rows + min(block, extra)) + head_half;
+                        end_idx = begin_idx + 2 * (rows - 1 + (block < extra));
+                    }
+                } else if constexpr (Phase == Hs64Phase::Prefix) {
                     // Dense scratch index, potentially non-contiguous query indices.
                     const int slot = static_cast<int>(blockIdx.x);
                     const int owner = slot / balance.split;
@@ -5964,7 +5984,8 @@ __forceinline__ __device__ void hs64_attention(
         params.topk == 2048 && params.topk_len_ptr == nullptr &&
         params.extra_topk < 0;
 
-    const int batch_step = kWorklist<T> == Hs64Worklist::Single ? 1 : int(gridDim.z);
+    const int batch_step = kHs64PairedRows<T> ? 2 :
+        (kWorklist<T> == Hs64Worklist::Single ? 1 : int(gridDim.z));
 #pragma unroll 1
 #pragma clang loop licm(disable)
     for (int batch_idx = begin_idx; batch_idx <= end_idx; batch_idx += batch_step) {
@@ -6062,10 +6083,14 @@ __forceinline__ __device__ void hs64_attention(
             end_block_idx = min(end_block_idx, balance.cut_pairs * 2);
         } else if constexpr (Phase == Hs64Phase::Resume) {
             const int owner = static_cast<int>(blockIdx.x);
-            const int row = batch_idx - begin_idx;
+            constexpr bool paired = kHs64PairedRows<T>;
+            const int row = (batch_idx - begin_idx) / (paired ? 2 : 1);
             // Short or fully masked rows use the original prolog.
             if (owner < balance.tail && row < balance.split && end_block_idx > balance.cut_pairs * 2) {
-                state = states + kHs64StateFloats * (owner * balance.split + row);
+                const int slot = paired
+                    ? (owner / 2 * balance.split + row) * 2 + (owner & 1)
+                    : owner * balance.split + row;
+                state = states + kHs64StateFloats * slot;
                 start_block_idx = balance.cut_pairs * 2;
             }
         }

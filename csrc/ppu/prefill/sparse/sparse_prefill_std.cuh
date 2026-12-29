@@ -23,6 +23,40 @@ using namespace cute;
 
 namespace flash {
 
+template<int Heads>
+struct H128TailTraits : Flash_fwd_kernel_traits<
+    512, Heads, 64, 16, false, false, cutlass::bfloat16_t, 512,
+    true, false, Heads / 16, 1, 64, 2, Heads / 8> {
+    static_assert(Heads == 32 || Heads == 64);
+    // The default 512-thread store covers 64 rows. For a smaller head tile
+    // map more lanes to each row, keeping every store within its own tile.
+    using GmemTiledCopyO = decltype(make_tiled_copy(
+        Copy_Atom<DefaultCopy, cutlass::bfloat16_t>{},
+        Layout<Shape<Int<Heads>, Int<512 / Heads>>, Stride<Int<512 / Heads>, _1>>{},
+        Layout<Shape<_1, _8>>{}));
+};
+
+// A single CTA shares a 64-candidate tile across 128 heads. Each group of
+// eight warps owns the same QK columns it would process in the H64 tile.
+// The two groups update softmax together, once per 64 candidates.
+struct H128SharedKvTraits : Flash_fwd_kernel_traits<
+    512, 128, 64, 16, false, true, cutlass::bfloat16_t, 512,
+    true, false, 8, 4, 64, 2, 16> {
+    // Keep the first 128 columns of Q in registers. KV stage 1 borrows
+    // this 32 KiB after the initial load, leaving room for P and scales.
+    static constexpr int kKeepSteps = 8;
+    static constexpr int kBorrowed = kBlockM * kKeepSteps * 16;
+    static constexpr int kQOffset = kBlockN * kHeadDim - kBorrowed;
+    static constexpr int kSmemSize =
+        kQOffset * sizeof(Element) + kSmemQSize + kSmemKVSize / 2 + kSmemCrossCut;
+    static_assert(kSmemSize + 2 * kBlockN * sizeof(bool) <= 256 * 1024);
+
+    // The normal full-Q register path does not apply to a shared prefix.
+    static constexpr bool Share_Q_K_smem = false;
+    static constexpr bool Is_Q_in_regs = false;
+};
+
+
 template<typename Kernel_traits, bool HAVE_TOPK_LENGTH, bool Is_causal = false, bool CrossCut = true,
          bool SINGLE_KV = false, typename PrefillParams = SparsePrefillParams>
 __global__ void __launch_bounds__(Kernel_traits::kNThreads, 1, 1)
@@ -118,8 +152,11 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                             Shape<Int<kBlockN>, Int<kHeadDim>>{},
                             make_stride(params.stride_kv_s_kv, _1{})); // may not used
 
-    // smem
-    Tensor sQ = make_tensor(make_smem_ptr(reinterpret_cast<Element*>(smem_)), typename Kernel_traits::SmemLayoutQ{});
+    constexpr bool kSharedPrefix = std::is_same_v<Kernel_traits, H128SharedKvTraits>;
+    static_assert(!kSharedPrefix || (!SINGLE_KV && kNWarps0 == kNWarps));
+    constexpr int q_offset = kSharedPrefix ? H128SharedKvTraits::kQOffset : 0;
+    auto storage = make_smem_ptr(reinterpret_cast<Element*>(smem_));
+    Tensor sQ = make_tensor(storage + q_offset, typename Kernel_traits::SmemLayoutQ{});
 
     Tensor sK = make_tensor(sQ.data() + (Kernel_traits::Share_Q_K_smem ? 0 : size(sQ)), SmemLayoutKNoAiu{});
 #if DSA_SIM_AIU
@@ -128,13 +165,15 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
     Tensor sVt = make_tensor(sK.data(), SmemLayoutVtNoAiu{});
     Tensor sVtNoSwizzle = make_tensor(sK.data(), SmemLayoutVtNoSwizzle{}); // only for layout
 
-    Tensor sK_double = make_tensor(sK.data() + (SINGLE_KV ? 0 : size(sK)), SmemLayoutKNoAiu{});
+    auto stage1 = kSharedPrefix ? storage : sK.data() + (SINGLE_KV ? 0 : size(sK));
+    Tensor sK_double = make_tensor(stage1, SmemLayoutKNoAiu{});
 #if DSA_SIM_AIU
     Tensor sKSim_double = make_tensor(sK_double.data(), SmemLayoutKSim{});
 #endif
     Tensor sVt_double = make_tensor(sK_double.data(), SmemLayoutVtNoAiu{});
 
-    Tensor sP = make_tensor(sK_double.data() + size(sK_double), typename Kernel_traits::SmemLayoutP{});
+    auto last_stage = kSharedPrefix ? sK.data() : sK_double.data();
+    Tensor sP = make_tensor(last_stage + size(sK_double), typename Kernel_traits::SmemLayoutP{});
     Tensor smem_row_scale = make_tensor(make_smem_ptr(reinterpret_cast<ElementAccum*>((sP.data() + size(sP)).get())),
         Shape<Int<kBlockM>>{}, Stride<_1>{});
     Tensor smem_row_via_warp = make_tensor(smem_row_scale.data() + size(smem_row_scale),
@@ -312,12 +351,25 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
         cute::copy(smem_tiled_copy_Q, tSsQ, tSrQ_copy_view);
     }
 
+    if constexpr (kSharedPrefix) {
+        // The CTA barrier at the top of the loop retires all Q readers
+        // before the first asynchronous copy into stage 1.
+        flash::cp_async_wait<0>();
+        __syncthreads();
+        Tensor view = smem_thr_copy_Q.retile_D(tSrQ);
+        #pragma unroll
+        for (int k = 0; k < H128SharedKvTraits::kKeepSteps; ++k)
+            cute::copy(smem_tiled_copy_Q, tSsQ(_, _, k), view(_, _, k));
+    }
+
     clear(acc_o);
 
     flash::SoftmaxBetweenWarps<USE_MMA_M8, kBlockM, AtomLayoutQ, AtomLayoutP, kNWarps0/AtomLayoutQ, 1/*ForceUseTsm*/> softmax;
-    if constexpr (kFusedSmallPrefill || (kBlockM == 16 && kBlockN == 32)) {
+    if constexpr (kSharedPrefix || std::is_same_v<Kernel_traits, H128TailTraits<32>> ||
+                  std::is_same_v<Kernel_traits, H128TailTraits<64>> ||
+                  kFusedSmallPrefill || (kBlockM == 16 && kBlockN == 32)) {
         // Empty lengths skip the first QK iteration that initializes these fragments.
-        if (topk_length == 0) {
+        if (kSharedPrefix || topk_length == 0) {
             cute::fill(softmax.row_max, -INFINITY);
             cute::clear(softmax.row_sum);
         }
@@ -358,9 +410,10 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
         auto tOsVt_current = kv_load_num % 2 == 0 ? tOsVt : tOsVt_double;
 
         if (warp_idx < kNWarps0) {
-            if constexpr (SINGLE_KV || kFusedSmallPrefill || (kBlockM == 16 && kBlockN == 32)) {
-                constexpr int kKeepQSteps = SINGLE_KV ? 8 : (kBlockN == 32 ? 4 : 32);
-                if (n_block == 0) {
+            if constexpr (kSharedPrefix || SINGLE_KV || kFusedSmallPrefill || (kBlockM == 16 && kBlockN == 32)) {
+                constexpr int kKeepQSteps = kSharedPrefix ? H128SharedKvTraits::kKeepSteps
+                    : SINGLE_KV ? 8 : (kBlockN == 32 ? 4 : 32);
+                if (!kSharedPrefix && n_block == 0) {
                     Tensor tSrQ_copy_view = smem_thr_copy_Q.retile_D(tSrQ);
                     #pragma unroll
                     for (int k = 0; k < kKeepQSteps; ++k)
@@ -397,17 +450,68 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
                 }
             }
 
-            n_block == 0
-                ? softmax.template softmax_rescale_per_warp</*Is_first=*/true,  /*Check_inf=*/true>(acc_s, smem_row_via_warp, smem_row_scale, params.sm_scale_div_log2)
-                : softmax.template softmax_rescale_per_warp</*Is_first=*/false, /*Check_inf=*/true>(acc_s, smem_row_via_warp, smem_row_scale, params.sm_scale_div_log2);
+            if constexpr (kSharedPrefix) {
+                // Warps w and w+8 own the same 16 heads, with 32 keys each.
+                // Lane groups of four have identical maxima. One lane publishes
+                // both rows together, leaving no duplicate shared-memory stores.
+                static_assert(AtomLayoutQ == 8 && AtomLayoutP == 4 && kNWarps == 16);
+                auto scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
+                auto &mx = softmax.row_max;
+                auto prev = make_fragment_like(mx);
+                cute::copy(mx, prev);
+                flash::reduce_max<false>(scores, mx);
+                auto *pairs = reinterpret_cast<float2 *>(smem_row_via_warp.data().get());
+                const int slot = warp_idx * 8 + lane_idx / 4;
+                if ((lane_idx & 3) == 0)
+                    pairs[slot] = make_float2(mx(0), mx(1));
+                asm volatile("ppu.bar.sync %0, %1;" : : "r"(1 + warp_idx % 8), "r"(64) : "memory");
+                const float2 peer = pairs[slot ^ 64];
+                mx(0) = fmaxf(mx(0), peer.x);
+                mx(1) = fmaxf(mx(1), peer.y);
+                #pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    const float cur = mx(m) == -INFINITY ? 0.f : mx(m);
+                    const float factor = exp2f((prev(m) - cur) * params.sm_scale_div_log2);
+                    softmax.scores_scale(m) = factor;
+                    softmax.row_sum(m) *= factor;
+                }
+                if (warp_idx < 8 && (lane_idx & 3) == 0) {
+                    auto *scale = reinterpret_cast<float2 *>(smem_row_scale.data().get());
+                    scale[slot] = make_float2(softmax.scores_scale(0), softmax.scores_scale(1));
+                }
+                flash::scale_apply_exp2(scores, mx, params.sm_scale_div_log2);
+                Tensor rS = flash::convert_type<Element>(acc_s);
+                cute::copy(smem_tiled_copy_S, smem_thr_copy_S.retile_S(rS), tSsS);
+                flash::reduce_sum<false>(scores, softmax.row_sum);
+            } else {
+                n_block == 0
+                    ? softmax.template softmax_rescale_per_warp</*Is_first=*/true,  /*Check_inf=*/true>(acc_s, smem_row_via_warp, smem_row_scale, params.sm_scale_div_log2)
+                    : softmax.template softmax_rescale_per_warp</*Is_first=*/false, /*Check_inf=*/true>(acc_s, smem_row_via_warp, smem_row_scale, params.sm_scale_div_log2);
 
-            Tensor rS = flash::convert_type<Element>(acc_s);
-            Tensor tSaS = smem_thr_copy_S.retile_S(rS);
-            cute::copy(smem_tiled_copy_S, tSaS, tSsS);
+                Tensor rS = flash::convert_type<Element>(acc_s);
+                Tensor tSaS = smem_thr_copy_S.retile_S(rS);
+                cute::copy(smem_tiled_copy_S, tSaS, tSsS);
+            }
         }
-        __syncthreads();
-        if (n_block > 0) {
-            softmax.template softmax_rescale_o(acc_o, smem_row_scale);
+        if constexpr (kSharedPrefix) {
+            // Four warps cover the same two groups of 16 heads in PV. Only
+            // these warps read the probabilities and scales published above.
+            // The full barrier at loop entry protects reuse of both buffers.
+            asm volatile("ppu.bar.sync %0, %1;" : : "r"(9 + warp_idx % 4), "r"(128) : "memory");
+            auto rc = make_tensor(acc_o.data(), flash::convert_layout_acc_rowcol(acc_o.layout()));
+            auto *scale = reinterpret_cast<const float2 *>(smem_row_scale.data().get());
+            #pragma unroll
+            for (int row = 0; row < size<0>(rc); row += 2) {
+                const float2 r = scale[(warp_idx % 4 + 4 * (row / 2)) * 8 + lane_idx / 4];
+                #pragma unroll
+                for (int col = 0; col < size<1>(rc); ++col) {
+                    rc(row, col) *= r.x;
+                    rc(row + 1, col) *= r.y;
+                }
+            }
+        } else {
+            __syncthreads();
+            if (n_block > 0) softmax.template softmax_rescale_o(acc_o, smem_row_scale);
         }
         flash::gemm(acc_o, tOrP, tOrVt, tOsP, tOsVt_current,
             tiled_mma_o, smem_tiled_copy_P, smem_tiled_copy_V,
@@ -437,6 +541,8 @@ flash_sparse_prefill_fwd_kernel(__grid_constant__ const PrefillParams params) {
         kv_load_num++;
     }
 
+    // All warp groups must release the paired layout before the final reduction.
+    if constexpr (kSharedPrefix) __syncthreads();
     if (warp_idx < kNWarps0) {
         softmax.template normalize_softmax_lse_per_warp<false, /*UseTbSync=*/false>(
             smem_row_via_warp, smem_row_scale, params.sm_scale, params.attn_sink,

@@ -220,14 +220,15 @@ __forceinline__ __device__ void wg0_step(
     auto sV1L = prefill::get_half_V<T, 0>(cur_sK1);
     auto nxt_sK1 = cur_sK0;
 
-    auto rPb = prefill::wg0_bunch_0<T, Last>(rP0, rO0, sScale0, sM, rL,
+    float output_scale[2];
+    auto rPb = prefill::wg0_bunch_0<T, Last>(output_scale, rP0, rO0, sScale0, sM, rL,
         params.sm_scale_div_log2, start_token_idx, tidx, vi, (block_idx / 2) % 2);
     NamedBarrier::arrive(T::NUM_THREADS, prefill::NamedBarriers::sScale0Ready);
     if constexpr (!Last) {
         issue_k<0, 4, T>(nxt_sK0, &barriers_K0[0], valid0, indices,
             block_idx + 4, real_end_block_idx, next0, tidx, params, next0, block_idx + 2);
     }
-    prefill::wg0_scale0_rO0<T>(rO0, sScale0, tidx);
+    prefill::wg0_scale0_rO0<T>(output_scale, rO0, sScale0, tidx);
     prefill::dsa_warpgroup_cooperative_pv_gemm_localP<T>(rPb, sV0L, rO0, tidx, warp);
 
     NamedBarrier::arrive_and_wait(T::NUM_THREADS, prefill::NamedBarriers::sScale1Ready);
@@ -289,12 +290,13 @@ __forceinline__ __device__ void wg1_step(
         issue_k<4, T::NUM_TILES, T, true, false>(nxt_sK1, &barriers_K1[1], valid0, indices,
             block_idx + 5, real_end_block_idx, next1, tidx, params, next1, block_idx + 3);
     }
-    auto rP1b = prefill::wg1_bunch_0<T, false, Last>(sScale1, rO1, sM, rL, sScale0, rP1,
+    float output_scale[2];
+    auto rP1b = prefill::wg1_bunch_0<T, false, Last>(output_scale, sScale1, rO1, sM, rL, sScale0, rP1,
         params.sm_scale_div_log2, start_token_idx + T::kBlockN, tidx,
         vi, 2 + (block_idx / 2) % 2, r_cur_max);
     prefill::save_rP1_to_sP<T>(rP1b, sP1, tidx);
     NamedBarrier::arrive(T::NUM_THREADS, prefill::NamedBarriers::sScale1Ready);
-    prefill::wg1_scale0_rO1<T>(rO1, sScale0, sScale1, tidx);
+    prefill::wg1_scale0_rO1<T>(output_scale, rO1, sScale0, sScale1, tidx);
     prefill::dsa_warpgroup_cooperative_pv_gemm_localP<T>(rP1b, sV1R, rO1, tidx, warp);
 
     NamedBarrier::arrive_and_wait(T::NUM_THREADS, prefill::NamedBarriers::sP0Ready);
